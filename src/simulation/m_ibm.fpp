@@ -881,8 +881,19 @@ contains
                 ! conductivity. No positivity bound: T_cond sets no density.
                 if (.not. chemistry .and. f_holds_twall(patch_ib(patch_id)%thermal_bc)) then
                     call s_phase_temperature(alpha_rho_IP(1)/alpha_IP(1), pres_IP, 1, T_IP)
-                    call s_blend_ghost_temperature(T_IP, patch_ib(patch_id)%Twall, -huge(1._wp), huge(1._wp), 1._wp, T_g)
+                    ! The mirror weight is the ghost depth over the image-point distance (1 for a plain mirror point): with
+                    ! ib_ip_min_dist the image point is farther out than the ghost is deep, and a weight of 1 then puts the
+                    ! isothermal surface (ip_dist - depth)/2 outside the wall. The velocity ghost uses the same ratio.
+                    call s_blend_ghost_temperature(T_IP, patch_ib(patch_id)%Twall, -huge(1._wp), huge(1._wp), &
+                                                   & min(abs(real(gp%levelset, kind=wp))/max(gp%ip_dist, sgm_eps), 1._wp), T_g)
                     ghost_points(i)%T_cond = T_g
+                end if
+
+                ! Adiabatic wall without chemistry: the ghost's own temperature is the image point's, taken ip_dist out, so its
+                ! faces with the first gas cells conduct. The conduction sees the mean of those cells instead, and the heat through
+                ! the faces of one ghost then sums to zero.
+                if (.not. chemistry .and. heat_conduction .and. patch_ib(patch_id)%thermal_bc == 0) then
+                    ghost_points(i)%T_cond = f_adiabatic_tcond(q_prim_vf, ib_markers, gp)
                 end if
 
                 call s_convert_species_to_mixture_variables_kernel(rho, gamma, pi_inf, qv_K, alpha_IP, alpha_rho_IP, Re_K)
@@ -5568,6 +5579,52 @@ contains
         end do
 
     end function f_face_theta
+
+    !> Conduction temperature of an adiabatic ghost without chemistry: the mean temperature of the fluid cells it shares a face
+    !! with, weighted by the face conductance (area over centre distance), so the conducted heat through its faces sums to zero.
+    !! T_cond_unset if it has no such cell.
+    function f_adiabatic_tcond(q_prim_vf, markers, gp) result(T_c)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
+        type(integer_field), intent(in)                     :: markers
+        type(ghost_point), intent(in)                       :: gp
+        real(wp)                                            :: T_c, T_n, w, sw, sT, h, area
+        integer, dimension(3)                               :: c
+        integer                                             :: dir, sgn
+
+        sw = 0._wp
+        sT = 0._wp
+        do dir = 1, num_dims
+            do sgn = -1, 1, 2
+                c = gp%loc
+                c(dir) = c(dir) + sgn
+                if (markers%sf(c(1), c(2), c(3)) /= 0) cycle
+                select case (dir)
+                case (1)
+                    h = abs(x_cc(c(1)) - x_cc(gp%loc(1)))
+                    area = dy(gp%loc(2))
+                    if (p > 0) area = area*dz(gp%loc(3))
+                case (2)
+                    h = abs(y_cc(c(2)) - y_cc(gp%loc(2)))
+                    area = dx(gp%loc(1))
+                    if (p > 0) area = area*dz(gp%loc(3))
+                case default
+                    h = abs(z_cc(c(3)) - z_cc(gp%loc(3)))
+                    area = dx(gp%loc(1))*dy(gp%loc(2))
+                end select
+                call s_phase_temperature(q_prim_vf(eqn_idx%cont%beg)%sf(c(1), c(2), c(3))/max(q_prim_vf(eqn_idx%adv%beg)%sf(c(1), &
+                                         & c(2), c(3)), sgm_eps), q_prim_vf(eqn_idx%E)%sf(c(1), c(2), c(3)), 1, T_n)
+                w = area/max(h, sgm_eps)
+                sw = sw + w
+                sT = sT + w*T_n
+            end do
+        end do
+        T_c = T_cond_unset
+        if (sw > 0._wp) T_c = sT/sw
+
+    end function f_adiabatic_tcond
 
     !> Ghost state for an immersed surface, from the image-point state and the surface state.
     !!
