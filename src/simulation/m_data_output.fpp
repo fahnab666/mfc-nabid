@@ -51,14 +51,14 @@ module m_data_output
 
     !> Per-body history files, one fixed-width text record per body per recorded step (s_write_ib_record): reals per record, and the
     !! units held open for the run (-1 until the first write)
-    integer, parameter  :: IB_FORCE_NF = 19, IB_HEAT_NF = 5
-    integer             :: ib_hist_file = -1          !< D/ib_forces.dat
-    integer             :: ib_heat_file = -1          !< D/ib_heat.dat
-    integer, parameter  :: LAG_EVOL_ID = 11           !< Per-rank Lagrangian evolution files
-    integer, parameter  :: LAG_STATS_ID = 12          !< Per-rank bubble statistics files
-    integer, parameter  :: LAG_VOID_ID = 13           !< D/voidfraction.dat
+    integer, parameter  :: IB_FORCE_NF = 19, IB_HEAT_NF = 5, IB_HEAT_NF_SPLIT = 7  !< 7: without chemistry (qdot_cond, qdot_visc)
+    integer             :: ib_hist_file = -1  !< D/ib_forces.dat
+    integer             :: ib_heat_file = -1  !< D/ib_heat.dat
+    integer, parameter  :: LAG_EVOL_ID = 11  !< Per-rank Lagrangian evolution files
+    integer, parameter  :: LAG_STATS_ID = 12  !< Per-rank bubble statistics files
+    integer, parameter  :: LAG_VOID_ID = 13  !< D/voidfraction.dat
     real(wp), parameter :: void_stat_min = 5.e-11_wp  !< Volume fraction above which a cell counts in the void statistics
-    real(wp)            :: next_write_time            !< Time of the next particle evolution write
+    real(wp)            :: next_write_time  !< Time of the next particle evolution write
 
     !> Optional filename prefix for LSO-filtered output (set to 'lso_' before writing filtered fields, '' otherwise)
     character(LEN=8), public :: lso_file_prefix = ''
@@ -1383,8 +1383,8 @@ contains
     impure subroutine s_write_ib_history(t_step)
 
         integer, intent(in) :: t_step
-        real(wp)            :: ib_buf(ib_state_nfields)
-        integer             :: i, ib_idx, n_write, row
+        real(wp)            :: ib_buf(ib_state_nfields), heat_buf(IB_HEAT_NF_SPLIT)
+        integer             :: i, ib_idx, n_write, row, nf_heat
         logical             :: wrt_force
 
         wrt_force = ib_force_wrt
@@ -1407,7 +1407,8 @@ contains
         $:GPU_UPDATE(host='[patch_ib(1:num_ibs)]')
 
         if (wrt_force) call s_open_ib_history(ib_hist_file, 'ib_forces', IB_FORCE_NF)
-        if (ib_heat_wrt) call s_open_ib_history(ib_heat_file, 'ib_heat', IB_HEAT_NF)
+        nf_heat = merge(IB_HEAT_NF_SPLIT, IB_HEAT_NF, .not. chemistry)
+        if (ib_heat_wrt) call s_open_ib_history(ib_heat_file, 'ib_heat', nf_heat)
 
         do i = 1, n_write
             ib_idx = i
@@ -1416,9 +1417,13 @@ contains
                 call s_pack_ib_state(patch_ib(ib_idx), mytime, ib_buf)
                 call s_write_ib_record(ib_hist_file, row, patch_ib(ib_idx)%gbl_patch_id, ib_buf(1:IB_FORCE_NF))
             end if
-            ! Mass and heat exchange of step N-1, and Twall at its end
-            if (ib_heat_wrt) call s_write_ib_record(ib_heat_file, row, patch_ib(ib_idx)%gbl_patch_id, [mytime, &
-                & patch_ib(ib_idx)%mdot, patch_ib(ib_idx)%mdot_face, patch_ib(ib_idx)%qdot, patch_ib(ib_idx)%Twall])
+            ! Mass and heat exchange of step N-1, and Twall at its end; without chemistry also the conducted heat and the viscous
+            ! work in the body's frame
+            if (ib_heat_wrt) then
+                heat_buf = [mytime, patch_ib(ib_idx)%mdot, patch_ib(ib_idx)%mdot_face, patch_ib(ib_idx)%qdot, &
+                                             & patch_ib(ib_idx)%Twall, patch_ib(ib_idx)%qdot_cond, patch_ib(ib_idx)%qdot_visc]
+                call s_write_ib_record(ib_heat_file, row, patch_ib(ib_idx)%gbl_patch_id, heat_buf(1:nf_heat))
+            end if
         end do
 
     end subroutine s_write_ib_history
@@ -1558,6 +1563,8 @@ contains
         end if
         call s_write_centroid_offsets(time_step)
         if (chemistry .and. chem_params%diffusion) call s_write_ib_conduction_temperature(time_step)
+        ! Without chemistry: the mirrored wall temperature of isothermal IB ghosts, so a restart's first stage conducts
+        if (.not. chemistry .and. heat_conduction) call s_write_ib_conduction_temperature(time_step)
 
     end subroutine s_write_ib_state_file
 

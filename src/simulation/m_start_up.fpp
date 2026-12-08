@@ -915,6 +915,8 @@ contains
 
         if (cfl_dt) then
             save_count = int(mytime/t_save)
+            ! An ib_stop_x stop falls between saves: keep the last regular save and write this one after it
+            if (ib_stop_hit) save_count = save_count + 1
         else
             save_count = t_step
         end if
@@ -1256,6 +1258,8 @@ contains
             call s_ibm_setup()
             ! the wall conduction temperature of the last stage, which the saved state cannot reproduce
             if (chemistry .and. chem_params%diffusion .and. merge(n_start, t_step_start, &
+                & cfl_dt) > 0) call s_read_ib_conduction_temperature(merge(n_start, t_step_start, cfl_dt))
+            if (.not. chemistry .and. heat_conduction .and. merge(n_start, t_step_start, &
                 & cfl_dt) > 0) call s_read_ib_conduction_temperature(merge(n_start, t_step_start, cfl_dt))
             ! resolve the body on each fine block from the geometry
             if (amr) call s_amr_setup_ib()
@@ -1867,7 +1871,12 @@ contains
             patch_ib(num_ibs)%y_centroid = ib_buf(18)
             patch_ib(num_ibs)%z_centroid = ib_buf(19)
             patch_ib(num_ibs)%radius = ib_buf(20)
-            if (patch_ib(num_ibs)%thermal_bc == 3) patch_ib(num_ibs)%Twall = ib_buf(21)
+            if (patch_ib(num_ibs)%thermal_bc == 3) then
+                ! a state file written without thermal_bc = 3 holds that run's Twall, 0 for an adiabatic body
+                @:PROHIBIT(ib_buf(21) < T_surface_min .or. ib_buf(21) > T_surface_max, &
+                           & "IB state file holds no temperature for a thermal_bc = 3 body; it was written by a run with another thermal_bc")
+                patch_ib(num_ibs)%Twall = ib_buf(21)
+            end if
             patch_ib(num_ibs)%mass_bank = ib_buf(22)
             local_ib_patch_ids(num_ibs) = num_ibs
         end do

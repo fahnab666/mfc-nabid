@@ -66,7 +66,7 @@ module m_ibm
     use m_patch_geometries
     use m_collisions
     use m_ib_wall_column
-    use m_riemann_state, only: flux_rsx_vf, flux_src_rsx_vf, flux_hatR_rsx_vf
+    use m_riemann_state, only: flux_rsx_vf, flux_src_rsx_vf, flux_hatR_rsx_vf, vel_src_rsx_vf
     use m_thermochem, only: num_species, gas_constant, molecular_weights, get_mixture_molecular_weight, get_mixture_energy_mass, &
         & get_mixture_thermal_conductivity_mixavg, get_species_mass_diffusivities_mixavg, get_mixture_specific_heat_cp_mass
 
@@ -87,7 +87,7 @@ module m_ibm
         & num_gps, f_ibm_fine_gps, s_ibm_tally_gps_by_body, s_ibm_check_bodies_on_one_rank, s_conserve_ib_mass, &
         & s_add_swept_cells, s_fill_uncovered_cells, s_ibm_set_conduction_temperature, s_ibm_restore_conduction_temperature, &
         & s_write_ib_conduction_temperature, s_read_ib_conduction_temperature, s_ibm_advance_wall_columns, s_wall_column_tcond, &
-        & f_wall_column_dt
+        & f_wall_column_dt, s_ib_stop_at_x, ib_stop_hit
 
     !> Ghost points at which the reacting-surface Newton solve did not reach its tolerance, so the point fell back to a chemically
     !! inert wall (keeping a prescribed Twall). Counted because that fallback is otherwise indistinguishable from a surface
@@ -112,6 +112,7 @@ module m_ibm
     !! tight packing can sit mostly in tier 2 and a second-order claim is then not true of that surface.
     integer, allocatable        :: n_fill_tier(:,:)
     type(integer_field), public :: ib_markers
+    logical                     :: ib_stop_hit = .false.  !< ib_stop_x was reached; the final save takes the next save index
     $:GPU_DECLARE(create='[ib_markers]')
 
     !> Body markers in the fine-advance frame, read by s_compute_rhs's body-cell RHS zeroing while amr_in_fine_advance: the advanced
@@ -166,6 +167,7 @@ module m_ibm
     !> gp_surf is filled when it is written (ib_surface_wrt) or integrated (ib_exchange).
     logical         :: record_surface
     logical, public :: ib_exchange = .false.   !< ib_heat is accumulated: some IB has thermal_bc = 3, ib_heat_wrt or ib_mass_relax
+    logical         :: ib_lumped = .false.     !< some IB, on any rank, has thermal_bc = 3
     logical         :: ib_mass_only = .false.  !< only the mass is accumulated, from fixed bodies without AMR (s_accumulate_ib_mass)
     logical, public :: ib_wall_col = .false.   !< Some IB has wall_column (m_ib_wall_column)
     logical         :: wc_ready = .false.      !< Columns initialized (from the gas, at the first step of a run or restart)
@@ -175,15 +177,18 @@ module m_ibm
     !! (1) surface area and (4) gasification rate, from gp_surf; (2) energy into the solid and (3) mass out of it, both summed over
     !! the faces between the body's cells and fluid cells with the RK stage weights, so over a step they are exactly the energy and
     !! mass the fluid exchanged with the body; (5) the gas mass of the body's ib_mass_relax shell; (6) a copy of the body's bank
-    !! (patch_ib%mass_bank) and (7) the share of it released this step, for the multi-rank exchange. Rows 1:5 are this rank's
-    !! partial sums until s_ib_exchange_heat adds them over the ranks that hold the body, through its owner.
-    integer, parameter                    :: ib_nheat = 7
+    !! (patch_ib%mass_bank) and (7) the share of it released this step, for the multi-rank exchange. Without chemistry, apart from
+    !! (2): (8) the conducted (Fourier) heat into the solid, which alone advances a lumped body there, and (9) the viscous work on
+    !! the wall in the body's frame. Rows 1:5 and 8:9 are this rank's partial sums until s_ib_exchange_heat adds them over the ranks
+    !! that hold the body, through its owner.
+    integer, parameter                    :: ib_nheat = 9
     real(wp), allocatable, dimension(:,:) :: ib_heat
     $:GPU_DECLARE(create='[ib_heat]')
 
-    !> Per patch_ib slot and shard: (1) energy and (2) mass from the face fluxes and (3) shell mass of ib_mass_relax, before they
-    !! are summed into ib_heat(2:3) and ib_heat(5). Every cell of a body's surface adds to the same few sums, and on AMD a device
-    !! atomic on a double is a compare-and-swap loop that serializes by address, so the adds are spread over ib_nshard sums.
+    !> Per patch_ib slot and shard: (1) energy and (2) mass from the face fluxes, (3) shell mass of ib_mass_relax, (4) conducted
+    !! heat and (5) viscous work, before they are summed into ib_heat(2:3), ib_heat(5) and ib_heat(8:9). Every cell of a body's
+    !! surface adds to the same few sums, and on AMD a device atomic on a double is a compare-and-swap loop that serializes by
+    !! address, so the adds are spread over ib_nshard sums.
     real(wp), allocatable, dimension(:,:,:) :: ib_part
     integer, parameter                      :: ib_nshard = 32  !< a power of two (f_ib_shard)
     $:GPU_DECLARE(create='[ib_part]')
@@ -213,12 +218,13 @@ module m_ibm
 
     ! IB force reduction (s_communicate_ib_forces): distinct neighborhood ranks in ascending order, and buffers allocated once
     integer, parameter    :: ib_rec_len = 7                           !< gbl_patch_id, force(1:3), torque(1:3)
+    integer, parameter    :: ib_heat_rec_len = 9                      !< gbl_patch_id, ib_heat(1:5), ib_heat(7:9)
     integer               :: n_ib_nbrs = 0
     integer, allocatable  :: ib_nbrs(:), ib_send_counts(:), ib_reqs(:), ib_stats(:,:)
     integer, allocatable  :: ib_reply_slots(:,:), ib_reply_counts(:)  !< s_ib_exchange_heat: bodies each neighbor sent partials of
     real(wp), allocatable :: ib_send_bufs(:,:), ib_recv_bufs(:,:)
-    private :: ib_rec_len, n_ib_nbrs, ib_nbrs, ib_send_counts, ib_reqs, ib_stats, ib_send_bufs, ib_recv_bufs, ib_reply_slots, &
-        & ib_reply_counts
+    private :: ib_rec_len, ib_heat_rec_len, n_ib_nbrs, ib_nbrs, ib_send_counts, ib_reqs, ib_stats, ib_send_bufs, ib_recv_bufs, &
+        & ib_reply_slots, ib_reply_counts
 
     ! s_handoff_ib_ownership buffers, allocated on its first call
     character(len=1), allocatable :: ho_send_buf(:), ho_recv_bufs(:,:)
@@ -387,10 +393,15 @@ contains
         if (chemistry .and. chem_params%diffusion) then
             @:ALLOCATE(gp_tc_rec(4, 1:max_num_gps))
         end if
+        ! Without chemistry: the same record buffer, for the T_cond restart file of isothermal IB ghosts
+        if (.not. chemistry .and. heat_conduction) then
+            @:ALLOCATE(gp_tc_rec(4, 1:max_num_gps))
+        end if
         ! Global, not per rank: s_update_ib_temperatures is collective, and a rank whose neighborhood holds no thermal_bc = 3
         ! body must still take part in its allreduce.
         call s_mpi_allreduce_integer_sum(int(count(patch_ib(1:num_ibs)%thermal_bc == 3), 8), n_lumped)
-        ib_exchange = n_lumped > 0 .or. ib_heat_wrt .or. ib_mass_relax > 0
+        ib_lumped = n_lumped > 0
+        ib_exchange = ib_lumped .or. ib_heat_wrt .or. ib_mass_relax > 0
         ib_mass_only = ib_mass_relax > 0 .and. n_lumped == 0 .and. .not. (ib_heat_wrt .or. ib_state_wrt .or. ib_force_wrt &
             & .or. moving_immersed_boundary_flag .or. amr .or. hypo_nc_mode == hypo_nc_mode_dual_pass)
         record_surface = ib_surface_wrt .or. ib_exchange
@@ -404,7 +415,7 @@ contains
             ! One slot per body this rank holds (patch_ib slots), with room for the count to change as bodies move between ranks
             call s_mpi_allreduce_max(real(num_ibs, wp), max_num_gps_rank)
             ib_slot_cap = int(max(1_8, min(int(num_gbl_ibs, 8), 2_8*int(max_num_gps_rank, 8) + 64_8)))
-            @:ALLOCATE(ib_heat(ib_nheat, ib_slot_cap), ib_part(3, ib_nshard, ib_slot_cap))
+            @:ALLOCATE(ib_heat(ib_nheat, ib_slot_cap), ib_part(5, ib_nshard, ib_slot_cap))
             ib_heat = 0._wp
             ib_part = 0._wp
             $:GPU_UPDATE(device='[ib_heat, ib_part]')
@@ -863,12 +874,15 @@ contains
                     alpha_rho_IP(1) = alpha_IP(1)*pres_IP*mw_g/(gas_constant*T_adv)
                 end if
 
-                ! Isothermal wall without chemistry: keep p_IP, set the ghost density from the mirrored temperature.
-                if (.not. chemistry .and. patch_ib(patch_id)%thermal_bc == 1) then
+                ! Isothermal wall without chemistry: the mirrored temperature sets the wall conduction only (T_cond, which
+                ! m_conduction reads through q_T_sf). The advected ghost stays the adiabatic one, so the wall face is impermeable
+                ! as for thermal_bc = 0: a ghost density from the mirror is denser than the gas when the thermal layer is
+                ! unresolved, and the unbalanced Riemann problem then passes gas, and its enthalpy, through the wall whatever the
+                ! conductivity. No positivity bound: T_cond sets no density.
+                if (.not. chemistry .and. f_holds_twall(patch_ib(patch_id)%thermal_bc)) then
                     call s_phase_temperature(alpha_rho_IP(1)/alpha_IP(1), pres_IP, 1, T_IP)
-                    call s_blend_ghost_temperature(T_IP, patch_ib(patch_id)%Twall, 0._wp, huge(1._wp), 1._wp, T_g)
-                    call s_phase_density(pres_IP, T_g, 1, rho_g)
-                    alpha_rho_IP(1) = alpha_IP(1)*rho_g
+                    call s_blend_ghost_temperature(T_IP, patch_ib(patch_id)%Twall, -huge(1._wp), huge(1._wp), 1._wp, T_g)
+                    ghost_points(i)%T_cond = T_g
                 end if
 
                 call s_convert_species_to_mixture_variables_kernel(rho, gamma, pi_inf, qv_K, alpha_IP, alpha_rho_IP, Re_K)
@@ -1067,6 +1081,10 @@ contains
             do i = 1, num_gps
                 gp = ghost_points(i)
                 if (gp%interp_valid) cycle
+                ! No image point to mirror: the wall value (first order) keeps this ghost's faces conducting
+                if (.not. chemistry) then
+                    if (f_holds_twall(patch_ib(gp%ib_patch_id)%thermal_bc)) ghost_points(i)%T_cond = patch_ib(gp%ib_patch_id)%Twall
+                end if
                 j = gp%loc(1)
                 k = gp%loc(2)
                 l = gp%loc(3)
@@ -1998,8 +2016,11 @@ contains
     !! surface solve, m c_s dT/dt = Q_in + c_s (T - T_ref) Mdot_out + heat_power - emissivity sigma A (T^4 - T_rad^4). Mdot_out is
     !! the solid's mass loss: the face mass sum also carries the ghost cells' non-conservation (a net inflow on a reacting
     !! cylinder). T_ref = 298.15 K is the reference of the formation enthalpies, so the gas energy the solid's lost carbon carries
-    !! is consistent. The step is explicit: the body's thermal time m c_s/(h A) is many orders of magnitude longer than a flow step.
-    !! For D/ib_heat.dat every body also keeps its gasification rate, face mass out and fluid heat in, Q_in (+ the c_s term for
+    !! is consistent. Without chemistry the wall is inert and Q_in is the conducted heat alone (ib_heat(8)): the total face energy
+    !! also holds the enthalpy of the mass the ghost cells and a moving body's swept cells exchange, which measured on a particle
+    !! curtain is of the size of the heat itself. The step is explicit: the body's thermal time m c_s/(h A) is many orders of
+    !! magnitude longer than a flow step. Every rank holding a body advances its copy with the same totals (s_ib_exchange_heat). For
+    !! D/ib_heat.dat every body also keeps its gasification rate, face mass out and fluid heat in, Q_in (+ the c_s term for
     !! thermal_bc = 3), in patch_ib%mdot, %mdot_face and %qdot.
     impure subroutine s_update_ib_temperatures(dt_step, q_cons_vf)
 
@@ -2035,13 +2056,19 @@ contains
         $:GPU_PARALLEL_LOOP(private='[g, i]')
         do g = 1, num_ibs
             ib_heat(5, g) = 0._wp
+            ib_heat(8, g) = 0._wp
+            ib_heat(9, g) = 0._wp
             do i = 1, ib_nshard
                 ib_heat(2, g) = ib_heat(2, g) + ib_part(1, i, g)
                 ib_heat(3, g) = ib_heat(3, g) + ib_part(2, i, g)
                 ib_heat(5, g) = ib_heat(5, g) + ib_part(3, i, g)
+                ib_heat(8, g) = ib_heat(8, g) + ib_part(4, i, g)
+                ib_heat(9, g) = ib_heat(9, g) + ib_part(5, i, g)
                 ib_part(1, i, g) = 0._wp
                 ib_part(2, i, g) = 0._wp
                 ib_part(3, i, g) = 0._wp
+                ib_part(4, i, g) = 0._wp
+                ib_part(5, i, g) = 0._wp
             end do
             ib_heat(6, g) = patch_ib(g)%mass_bank
         end do
@@ -2060,8 +2087,8 @@ contains
             end if
         end if
 
-        ! On the device, where patch_ib is current (moving IBs update it there). Twall advances only for the bodies this rank holds,
-        ! which stays consistent because thermal_bc = 3 requires moving_ibm = 0 (case_validator)
+        ! On the device, where patch_ib is current (moving IBs update it there). Every rank holding a body has the same totals and
+        ! the same Twall (s_ib_exchange_heat, s_handoff_ib_ownership), so the copies of a moving body stay identical
         $:GPU_PARALLEL_LOOP(private='[i, q_in]', copyin='[dt_step]')
         do i = 1, num_ibs
             q_in = ib_heat(2, i)
@@ -2069,7 +2096,10 @@ contains
             patch_ib(i)%mdot = ib_heat(4, i)
             patch_ib(i)%mdot_face = ib_heat(3, i)
             patch_ib(i)%qdot = q_in
+            patch_ib(i)%qdot_cond = ib_heat(8, i)
+            patch_ib(i)%qdot_visc = ib_heat(9, i)
             if (patch_ib(i)%thermal_bc == 3) then
+                if (.not. chemistry) q_in = ib_heat(8, i)
                 q_in = q_in + patch_ib(i)%heat_power - patch_ib(i)%emissivity*sigma_sb*ib_heat(1, &
                                        & i)*(patch_ib(i)%Twall**4 - patch_ib(i)%T_rad**4)
                 patch_ib(i)%Twall = min(max(patch_ib(i)%Twall &
@@ -3702,7 +3732,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf, q_prim_vf
         type(integer_field), intent(in) :: markers  !< ib_markers, or ib_markers_fine on an AMR fine frame
         real(wp), dimension(3) :: f, r, tq, vb
-        real(wp) :: area, w, f_E, f_m, f_mom
+        real(wp) :: area, w, f_E, f_m, f_mom, f_c, f_v, u_rel
         integer :: i, j, k, l, jn, kn, ln, ci, cj, ck, side, ib_id, ib_tmp, xp, yp, zp, g
         integer :: j0, k0, l0, fj, fk, fl, ibm, jl, kl, ll, sd, bw, cov, nc, sh, c
         logical :: has_src, has_src_E, do_ft, all_ibs, dual_pass, hatR, fine, heat, covd
@@ -3749,8 +3779,8 @@ contains
 
         ! Face (j, k, l) lies between that cell and the next one along idir
         $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, jn, kn, ln, ci, cj, ck, side, ib_id, ib_tmp, xp, yp, zp, g, area, &
-                            & f, r, tq, vb, f_E, f_m, f_mom, hatR, fj, fk, fl, ibm, jl, kl, ll, covd, sh]', firstprivate='[fine, &
-                            & heat, cov, nc, sd, bw]')
+                            & f, r, tq, vb, f_E, f_m, f_mom, f_c, f_v, u_rel, hatR, fj, fk, fl, ibm, jl, kl, ll, covd, sh]', &
+                            & firstprivate='[fine, heat, cov, nc, sd, bw]')
         do l = l0, p
             do k = k0, n
                 do j = j0, m
@@ -3862,6 +3892,26 @@ contains
                                 ib_part(1, sh, g) = ib_part(1, sh, g) + real(side, wp)*w*area*f_E
                                 $:GPU_ATOMIC(atomic='update')
                                 ib_part(2, sh, g) = ib_part(2, sh, g) - real(side, wp)*w*area*f_m
+                                ! Without chemistry flux_src(E) = u_face.flux_src(mom) - k dT/dn. Its conducted part f_c is the heat
+                                ! into the solid; f_v is the viscous work in the body's frame, zero at an exact no-slip wall. Kept
+                                ! apart from the total, whose Riemann part carries the enthalpy of the mass a ghost-cell wall leaks
+                                if (has_src .and. .not. chemistry) then
+                                    f_c = flux_src_rsx_vf(j, k, l, eqn_idx%E)
+                                    f_v = 0._wp
+                                    if (viscous) then
+                                        do i = 1, num_dims
+                                            f_mom = flux_src_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1)
+                                            u_rel = vel_src_rsx_vf(j, k, l, i)
+                                            f_c = f_c - u_rel*f_mom
+                                            if (patch_ib(ib_id)%moving_ibm > 0) u_rel = u_rel - vb(i)
+                                            f_v = f_v + u_rel*f_mom
+                                        end do
+                                    end if
+                                    $:GPU_ATOMIC(atomic='update')
+                                    ib_part(4, sh, g) = ib_part(4, sh, g) + real(side, wp)*w*area*f_c
+                                    $:GPU_ATOMIC(atomic='update')
+                                    ib_part(5, sh, g) = ib_part(5, sh, g) + real(side, wp)*w*area*f_v
+                                end if
                             end if
                         end if
                     end if
@@ -4229,7 +4279,8 @@ contains
         max_recs = min(size(patch_ib), num_local_ibs_max)
         allocate (ib_send_counts(n_ib_nbrs), ib_reqs(2*n_ib_nbrs), ib_stats(MPI_STATUS_SIZE, 2*n_ib_nbrs))
         allocate (ib_reply_slots(max_recs, max(n_ib_nbrs, 1)), ib_reply_counts(max(n_ib_nbrs, 1)))
-        allocate (ib_send_bufs(ib_rec_len*max_recs, max(n_ib_nbrs, 1)), ib_recv_bufs(ib_rec_len*max_recs, max(n_ib_nbrs, 1)))
+        allocate (ib_send_bufs(max(ib_rec_len, ib_heat_rec_len)*max_recs, max(n_ib_nbrs, 1)))
+        allocate (ib_recv_bufs(max(ib_rec_len, ib_heat_rec_len)*max_recs, max(n_ib_nbrs, 1)))
 #endif
 
     end subroutine s_setup_ib_force_comm
@@ -4247,18 +4298,19 @@ contains
 
     end function f_ib_nbr_slot
 
-    !> Adds ib_heat(1:5) (the host copy: this rank's partial sums per slot) over the ranks that hold each body, through its owner
-    !! (patch_ib%owner_rank), and, with ib_mass_relax, steps the owners' banks. Phase 1: each rank sends its nonzero partials of
-    !! bodies it does not own to the owner, which adds them in ascending source-rank order. Phase 2: each owner returns the totals
-    !! and the bank's release (row 7) to the ranks that sent, the only ranks with cells of the body. Both are point-to-point with
-    !! neighborhood ranks and carry only bodies a rank shares, so the volume follows the bodies on rank boundaries, not the body
-    !! count.
+    !> Adds ib_heat(1:5) and ib_heat(8:9) (the host copy: this rank's partial sums per slot) over the ranks that hold each body,
+    !! through its owner (patch_ib%owner_rank), and, with ib_mass_relax, steps the owners' banks. Phase 1: each rank sends its
+    !! nonzero partials of bodies it does not own to the owner, which adds them in ascending source-rank order. Phase 2: each owner
+    !! returns the totals and the bank's release (row 7). Without a lumped body they go to the ranks that sent, the only ranks with
+    !! cells of the body, so the volume follows the bodies on rank boundaries, not the body count. With one (ib_lumped) every owner
+    !! sends all its bodies to every neighborhood rank, as s_communicate_ib_forces does: a rank holding a body without cells of it
+    !! must advance the same Twall, which it uses once the body reaches its cells. One record layout serves both phases.
     impure subroutine s_ib_exchange_heat(dt_step)
 
         real(wp), intent(in) :: dt_step
 
 #ifdef MFC_MPI
-        integer, parameter :: nf = 6  !< gbl_patch_id, ib_heat(1:5)
+        integer, parameter :: nf = ib_heat_rec_len
         integer            :: i, j, s, r, slot, pos, nvals, ierr
 
         if (n_ib_nbrs > 0) then
@@ -4268,11 +4320,9 @@ contains
             ib_send_counts = 0
             do i = 1, num_ibs
                 if (patch_ib(i)%owner_rank == proc_rank) cycle
-                if (all(ib_heat(1:5,i) == 0._wp)) cycle
+                if (all(ib_heat(1:5,i) == 0._wp) .and. all(ib_heat(8:9,i) == 0._wp)) cycle
                 slot = f_ib_nbr_slot(patch_ib(i)%owner_rank)
-                pos = nf*ib_send_counts(slot)
-                ib_send_bufs(pos + 1, slot) = real(patch_ib(i)%gbl_patch_id, wp)
-                ib_send_bufs(pos + 2:pos + nf,slot) = ib_heat(1:5,i)
+                call s_pack_ib_heat(i, ib_send_bufs(nf*ib_send_counts(slot) + 1:nf*(ib_send_counts(slot) + 1),slot))
                 ib_send_counts(slot) = ib_send_counts(slot) + 1
             end do
             do s = 1, n_ib_nbrs
@@ -4290,7 +4340,8 @@ contains
                     call s_get_neighborhood_idx(nint(ib_recv_bufs(pos + 1, s)), j)
                     @:ASSERT(j > 0, 'IB partial for an IB this rank does not hold')
                     @:ASSERT(patch_ib(j)%owner_rank == proc_rank, 'IB partial for an IB this rank does not own')
-                    ib_heat(1:5,j) = ib_heat(1:5,j) + ib_recv_bufs(pos + 2:pos + nf,s)
+                    ib_heat(1:5,j) = ib_heat(1:5,j) + ib_recv_bufs(pos + 2:pos + 6,s)
+                    ib_heat(8:9,j) = ib_heat(8:9,j) + ib_recv_bufs(pos + 8:pos + 9,s)
                     ib_reply_counts(s) = ib_reply_counts(s) + 1
                     ib_reply_slots(ib_reply_counts(s), s) = j
                 end do
@@ -4306,39 +4357,63 @@ contains
         end if
         if (n_ib_nbrs == 0) return
 
-        do s = 1, n_ib_nbrs
-            ib_reqs(s) = MPI_REQUEST_NULL
-            ib_reqs(n_ib_nbrs + s) = MPI_REQUEST_NULL
-            if (ib_send_counts(s) > 0) then
+        if (ib_lumped) then
+            do s = 1, n_ib_nbrs
                 call MPI_IRECV(ib_recv_bufs(:,s), size(ib_recv_bufs, 1), mpi_p, ib_nbrs(s), 613, MPI_COMM_WORLD, ib_reqs(s), ierr)
-            end if
-            if (ib_reply_counts(s) == 0) cycle
-            do r = 0, ib_reply_counts(s) - 1
-                j = ib_reply_slots(r + 1, s)
-                pos = ib_rec_len*r
-                ib_send_bufs(pos + 1, s) = real(patch_ib(j)%gbl_patch_id, wp)
-                ib_send_bufs(pos + 2:pos + 6,s) = ib_heat(1:5,j)
-                ib_send_bufs(pos + 7, s) = ib_heat(7, j)
             end do
-            call MPI_ISEND(ib_send_bufs(:,s), ib_rec_len*ib_reply_counts(s), mpi_p, ib_nbrs(s), 613, MPI_COMM_WORLD, &
-                           & ib_reqs(n_ib_nbrs + s), ierr)
-        end do
+            do i = 1, num_local_ibs
+                call s_pack_ib_heat(local_ib_patch_ids(i), ib_send_bufs(nf*(i - 1) + 1:nf*i,1))
+            end do
+            do s = 1, n_ib_nbrs
+                call MPI_ISEND(ib_send_bufs(:,1), nf*num_local_ibs, mpi_p, ib_nbrs(s), 613, MPI_COMM_WORLD, &
+                               & ib_reqs(n_ib_nbrs + s), ierr)
+            end do
+        else
+            do s = 1, n_ib_nbrs
+                ib_reqs(s) = MPI_REQUEST_NULL
+                ib_reqs(n_ib_nbrs + s) = MPI_REQUEST_NULL
+                if (ib_send_counts(s) > 0) then
+                    call MPI_IRECV(ib_recv_bufs(:,s), size(ib_recv_bufs, 1), mpi_p, ib_nbrs(s), 613, MPI_COMM_WORLD, ib_reqs(s), &
+                                   & ierr)
+                end if
+                if (ib_reply_counts(s) == 0) cycle
+                do r = 1, ib_reply_counts(s)
+                    call s_pack_ib_heat(ib_reply_slots(r, s), ib_send_bufs(nf*(r - 1) + 1:nf*r,s))
+                end do
+                call MPI_ISEND(ib_send_bufs(:,s), nf*ib_reply_counts(s), mpi_p, ib_nbrs(s), 613, MPI_COMM_WORLD, &
+                               & ib_reqs(n_ib_nbrs + s), ierr)
+            end do
+        end if
         call MPI_WAITALL(2*n_ib_nbrs, ib_reqs, ib_stats, ierr)
 
         do s = 1, n_ib_nbrs
-            if (ib_send_counts(s) == 0) cycle
+            if (.not. ib_lumped .and. ib_send_counts(s) == 0) cycle
             call MPI_GET_COUNT(ib_stats(:,s), mpi_p, nvals, ierr)
-            do r = 0, nvals/ib_rec_len - 1
-                pos = ib_rec_len*r
+            do r = 0, nvals/nf - 1
+                pos = nf*r
                 call s_get_neighborhood_idx(nint(ib_recv_bufs(pos + 1, s)), j)
-                @:ASSERT(j > 0, 'IB total for an IB this rank does not hold')
+                ! a broadcast also reaches neighbors that do not hold the body (a body past a non-periodic domain end)
+                @:ASSERT(j > 0 .or. ib_lumped, 'IB total for an IB this rank does not hold')
+                if (j <= 0) cycle
                 ib_heat(1:5,j) = ib_recv_bufs(pos + 2:pos + 6,s)
-                ib_heat(7, j) = ib_recv_bufs(pos + 7, s)
+                ib_heat(7:9,j) = ib_recv_bufs(pos + 7:pos + 9,s)
             end do
         end do
 #endif
 
     end subroutine s_ib_exchange_heat
+
+    !> One body's record of s_ib_exchange_heat: gbl_patch_id, ib_heat(1:5), ib_heat(7:9)
+    pure subroutine s_pack_ib_heat(i, rec)
+
+        integer, intent(in)   :: i
+        real(wp), intent(out) :: rec(ib_heat_rec_len)
+
+        rec(1) = real(patch_ib(i)%gbl_patch_id, wp)
+        rec(2:6) = ib_heat(1:5,i)
+        rec(7:9) = ib_heat(7:9,i)
+
+    end subroutine s_pack_ib_heat
 
     !> At a handoff, move the ib_mass_relax banks of the bodies that changed owner from the old owner to the new one. The new owner
     !! knows which neighbors to expect from (gain_from); the old owner queued its records in s_handoff_ib_ownership.
@@ -4621,6 +4696,8 @@ contains
                             ib_send_bufs(2*ib_send_counts(slot), slot) = patch_ib(j)%mass_bank
                         end if
                         patch_ib(j)%owner_rank = tmp_patch%owner_rank
+                        ! a lumped body's temperature is the owner's: the copies agree already, and this keeps them so
+                        if (patch_ib(j)%thermal_bc == 3) patch_ib(j)%Twall = tmp_patch%Twall
                     end if
                 end do
             end do
@@ -4999,6 +5076,35 @@ contains
     end subroutine s_ibm_setup_fine
 
     !> Finalize the IBM module
+    !> Ends the run, with a final save, once the downstream surface of any IB reaches ib_stop_x
+    impure subroutine s_ib_stop_at_x(t_step)
+
+        integer, intent(in) :: t_step
+        real(wp)            :: x_front, x_front_glb
+        integer             :: i
+
+        x_front = -huge(1._wp)
+        if (num_ibs > 0) then
+            $:GPU_UPDATE(host='[patch_ib(1:num_ibs)]')
+            do i = 1, num_ibs
+                x_front = max(x_front, patch_ib(i)%x_centroid + patch_ib(i)%radius)
+            end do
+        end if
+        call s_mpi_allreduce_max(x_front, x_front_glb)
+        if (x_front_glb < ib_stop_x) return
+
+        if (proc_rank == 0) print '(A,ES14.6,A,ES14.6)', ' IB front reached ib_stop_x at x = ', x_front_glb, &
+            & ', stopping at t = ', mytime
+        ! The save that follows sees the run as finished and writes the last state; the loop then exits
+        ib_stop_hit = .true.
+        if (cfl_dt) then
+            t_stop = mytime
+        else
+            t_step_stop = t_step
+        end if
+
+    end subroutine s_ib_stop_at_x
+
     impure subroutine s_finalize_ibm_module()
 
         integer :: i

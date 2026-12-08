@@ -727,6 +727,7 @@ def _load():
     _r("wall_column_dt_frac", REAL, {"ib"})
     _r("ib_visc_compact", LOG, {"ib", "viscosity"})
     _r("ib_uncover_fill", LOG, {"ib"})
+    _r("ib_stop_x", REAL, {"ib"})
 
     # Probes
     _r("num_probes", INT, {"probes"})
@@ -1633,6 +1634,7 @@ _nv(
     "wall_column_dt_frac",
     "ib_visc_compact",
     "ib_uncover_fill",
+    "ib_stop_x",
     "tau_star",
     "cont_damage_s",
     "alpha_bar",

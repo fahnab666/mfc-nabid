@@ -9,6 +9,8 @@ program p_main
     use m_start_up
     use m_time_steppers
     use m_data_output, only: s_write_ib_history
+    use m_ibm, only: s_ib_stop_at_x
+    use m_helper_basic, only: f_is_default
     use m_nvtx
 
     implicit none
@@ -82,6 +84,8 @@ program p_main
         end if
 
         call s_perform_time_step(t_step, time_avg)
+
+        if (ib .and. .not. f_is_default(ib_stop_x)) call s_ib_stop_at_x(t_step)
 
         if (cfl_dt) then
             ! Save once per index; a mod(mytime, t_save) < dt test can refire on a restart and overwrite n_start

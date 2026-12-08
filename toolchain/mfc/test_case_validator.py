@@ -979,10 +979,11 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**self.case(thermal_bc=1, Twall=1200.0), "ib_surface_wrt": "T"}, "ib_surface_wrt requires ib and chemistry")
         self.assertAccepts({**self.case(thermal_bc=1, Twall=1200.0), "chemistry": "T", "ib_surface_wrt": "T"})
 
-    def test_heat_output_needs_chemistry_and_face_fluxes(self):
+    def test_heat_output_needs_ib_and_face_fluxes(self):
         body = {**self.case(thermal_bc=1, Twall=1200.0), "chemistry": "T", "ib_heat_wrt": "T"}
         self.assertAccepts(body)
-        self.assertRejects({**body, "chemistry": "F"}, "ib_heat_wrt requires ib and chemistry")
+        self.assertAccepts({**self.case(), "ib_heat_wrt": "T"})
+        self.assertRejects({**BASE_2D, "ib_heat_wrt": "T"}, "ib_heat_wrt requires ib")
         self.assertRejects({**body, "igr": "T"}, "IGR does not support the immersed boundary method")
         self.assertRejects({**body, "cyl_coord": "T"}, "require Cartesian coordinates")
         self.assertAccepts({**body, "patch_ib(1)%moving_ibm": 1})
@@ -1020,9 +1021,19 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**body, "patch_ib(1)%rho_solid": 0.0}, "rho_solid must be > 0 when thermal_bc = 3")
         self.assertRejects({**body, "patch_ib(1)%Twall": 50.0}, "Twall must be within")
         self.assertRejects({**body, "patch_ib(1)%geometry": 3, "patch_ib(1)%length_x": 0.1, "patch_ib(1)%length_y": 0.1}, "requires a circle (2), sphere (8) or cylinder (10)")
-        self.assertRejects({**body, "chemistry": "F"}, "thermal_bc = 3 requires chemistry = T")
         self.assertRejects({**body, "igr": "T"}, "IGR does not support the immersed boundary method")
-        self.assertRejects({**body, "patch_ib(1)%moving_ibm": 1}, "thermal_bc = 3 requires moving_ibm = 0")
+        self.assertRejects({**body, "patch_ib(1)%moving_ibm": 1}, "thermal_bc = 3 on a moving body requires chemistry = F")
+
+    def test_a_lumped_body_without_chemistry_conducts_and_may_move(self):
+        """Its temperature follows the diffusive heat flux in its own frame, so it needs a conducting single fluid."""
+        body = {**self.case(thermal_bc=3, Twall=300.0, rho_solid=2520.0, cp_solid=840.0), "fluid_pp(1)%k_therm": 1.0e-3, "fluid_pp(1)%cv": 1.0}
+        self.assertAccepts(body)
+        self.assertAccepts({**body, "patch_ib(1)%moving_ibm": 2, "patch_ib(1)%mass": 1.0})
+        self.assertRejects({**body, "fluid_pp(1)%k_therm": 0.0}, "thermal_bc = 3 requires chemistry = T or fluid_pp(1)%k_therm > 0")
+        self.assertRejects({**body, "num_fluids": 2}, "thermal_bc = 3 without chemistry requires num_fluids = 1")
+        self.assertRejects({**body, "patch_ib(1)%Twall": 50.0}, "Twall must be within")
+        self.assertRejects({**body, "patch_ib(1)%emissivity": 0.9, "patch_ib(1)%T_rad": 300.0}, "emissivity > 0 requires chemistry = T")
+        self.assertRejects({**body, "patch_ib(1)%v_blow": 1.0}, "thermal_bc = 3 without chemistry cannot be combined with v_blow > 0")
 
     def test_a_lumped_body_radiates_only_with_a_sink_temperature(self):
         body = {**self.case(thermal_bc=3, Twall=1200.0, rho_solid=1800.0, cp_solid=700.0), "chemistry": "T"}

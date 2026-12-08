@@ -739,6 +739,7 @@ contains
         many_ib_patch_parallelism = .false.
         ib_second_order_vel = .false.
         ib_ip_min_dist = 0._wp
+        ib_stop_x = dflt_real
         ib_flux_wall = .false.
         ib_slip_ccst = .false.
         ib_ip_interp = -1  ! auto (s_initialize_ibm_module): 2, or 1 with ib_second_order_vel

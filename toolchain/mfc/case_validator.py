@@ -986,7 +986,9 @@ class CaseValidator:
         ib_surface_wrt = self.get("ib_surface_wrt", "F") == "T"
         self.prohibit(ib_surface_wrt and not (ib and self.get("chemistry", "F") == "T"), "ib_surface_wrt requires ib and chemistry")
         ib_heat_wrt = self.get("ib_heat_wrt", "F") == "T"
-        self.prohibit(ib_heat_wrt and not (ib and self.get("chemistry", "F") == "T"), "ib_heat_wrt requires ib and chemistry")
+        # Relaxed 2026-11-29 for the thermal-curtain grid-convergence study: without chemistry the record still holds the
+        # fluid heat into each body (qdot, the solver's face energy fluxes, accumulated whenever ib_exchange is on)
+        self.prohibit(ib_heat_wrt and not ib, "ib_heat_wrt requires ib")
         ib_force_stride = self.get("ib_force_stride", 1)
         self.prohibit(ib_force_stride < 1, "ib_force_stride must be >= 1")
 
@@ -1028,20 +1030,22 @@ class CaseValidator:
             self.prohibit(thermal_bc not in (0, 1, 2, 3), f"patch_ib({i})%thermal_bc must be 0, 1, 2 or 3")
             self.prohibit(surface_reaction not in (0, 1), f"patch_ib({i})%surface_reaction must be 0 or 1")
 
-            # Without chemistry only thermal_bc = 1 is implemented; its wall flux needs k_therm, and it handles one fluid.
+            # Without chemistry a held wall temperature (thermal_bc = 1 prescribed, 3 lumped) is implemented; its wall flux needs
+            # k_therm, and it handles one fluid.
             if thermal_bc != 0:
                 self.prohibit(inj_species > 0, f"patch_ib({i})%thermal_bc /= 0 cannot be combined with inj_species > 0")
-            self.prohibit(not chemistry and thermal_bc not in (0, 1), f"patch_ib({i})%thermal_bc = {thermal_bc} requires chemistry = T")
-            if thermal_bc == 1 and not chemistry:
+            self.prohibit(not chemistry and thermal_bc == 2, f"patch_ib({i})%thermal_bc = {thermal_bc} requires chemistry = T")
+            if thermal_bc in (1, 3) and not chemistry:
                 conducts = any((self.get(f"fluid_pp({q})%k_therm") or 0) > 0 for q in range(1, (self.get("num_fluids") or 1) + 1))
-                self.prohibit(not conducts, f"patch_ib({i})%thermal_bc = 1 requires chemistry = T or fluid_pp(1)%k_therm > 0")
-                self.prohibit((self.get("num_fluids") or 1) != 1, f"patch_ib({i})%thermal_bc = 1 without chemistry requires num_fluids = 1")
-                self.prohibit((self.get(f"patch_ib({i})%Twall", 0.0) or 0.0) <= 0, f"patch_ib({i})%Twall must be positive when thermal_bc = 1")
+                self.prohibit(not conducts, f"patch_ib({i})%thermal_bc = {thermal_bc} requires chemistry = T or fluid_pp(1)%k_therm > 0")
+                self.prohibit((self.get("num_fluids") or 1) != 1, f"patch_ib({i})%thermal_bc = {thermal_bc} without chemistry requires num_fluids = 1")
+                self.prohibit((self.get(f"patch_ib({i})%Twall", 0.0) or 0.0) <= 0, f"patch_ib({i})%Twall must be positive when thermal_bc = {thermal_bc}")
 
             # Bounded by the tabulated thermodynamic range, not merely positive: a wall
             # temperature outside it is a state the NASA polynomial fits do not cover, and the
-            # ghost reconstruction can only hand such a value straight back.
-            if thermal_bc in (1, 3) and chemistry:
+            # ghost reconstruction can only hand such a value straight back. A lumped body's
+            # update clamps to the same window with or without chemistry.
+            if (thermal_bc == 1 and chemistry) or thermal_bc == 3:
                 surface_window = get_fortran_real_constants()
                 t_min = surface_window.get("T_surface_min", 200.0)
                 t_max = surface_window.get("T_surface_max", 5000.0)
@@ -1053,8 +1057,7 @@ class CaseValidator:
 
             self.prohibit(thermal_bc == 2 and surface_reaction != 1, f"patch_ib({i})%thermal_bc = 2 requires surface_reaction = 1")
 
-            # thermal_bc = 3 evolves Twall as one lumped body, so it needs the body's heat capacity and volume. Moving bodies are
-            # excluded: the evolved Twall is not carried with a body that changes rank.
+            # thermal_bc = 3 evolves Twall as one lumped body, so it needs the body's heat capacity and volume.
             if thermal_bc == 3:
                 for prop in ("rho_solid", "cp_solid"):
                     self.prohibit((self.get(f"patch_ib({i})%{prop}", 0.0) or 0.0) <= 0, f"patch_ib({i})%{prop} must be > 0 when thermal_bc = 3")
@@ -1062,7 +1065,31 @@ class CaseValidator:
                     self.get(f"patch_ib({i})%geometry", 0) not in (2, 8, 10),
                     f"patch_ib({i})%thermal_bc = 3 requires a circle (2), sphere (8) or cylinder (10)",
                 )
-                self.prohibit((self.get(f"patch_ib({i})%moving_ibm", 0) or 0) != 0, f"patch_ib({i})%thermal_bc = 3 requires moving_ibm = 0")
+                # With chemistry the body takes the total face energy, which for a moving wall carries the energy of the gas it
+                # sweeps; without chemistry it takes the diffusive flux in its own frame, which holds for a moving body.
+                self.prohibit(
+                    chemistry and (self.get(f"patch_ib({i})%moving_ibm", 0) or 0) != 0,
+                    f"patch_ib({i})%thermal_bc = 3 on a moving body requires chemistry = F",
+                )
+                # Without chemistry there are no surface records (the radiating area) and the blown gas's enthalpy is not booked
+                if not chemistry:
+                    self.prohibit(
+                        (self.get(f"patch_ib({i})%emissivity", 0.0) or 0.0) > 0,
+                        f"patch_ib({i})%emissivity > 0 requires chemistry = T",
+                    )
+                    self.prohibit(
+                        (self.get(f"patch_ib({i})%v_blow", 0.0) or 0.0) > 0,
+                        f"patch_ib({i})%thermal_bc = 3 without chemistry cannot be combined with v_blow > 0",
+                    )
+                # A two-way body moves with patch_ib%mass and warms with rho_solid times its volume: one solid, so they should agree
+                mass, radius, rho_solid = (self.get(f"patch_ib({i})%{a}") for a in ("mass", "radius", "rho_solid"))
+                geometry = self.get(f"patch_ib({i})%geometry", 0)
+                if (self.get(f"patch_ib({i})%moving_ibm", 0) or 0) >= 2 and geometry in (2, 8) and all(self._is_numeric(v) for v in (mass, radius, rho_solid)):
+                    volume = math.pi * radius**2 if geometry == 2 else 4.0 / 3.0 * math.pi * radius**3
+                    self.warn(
+                        abs(rho_solid * volume - mass) > 1e-6 * abs(mass),
+                        f"patch_ib({i}): rho_solid times the body's volume ({rho_solid * volume:g}) differs from its mass ({mass:g}); the lumped temperature uses the former",
+                    )
                 # The lumped mass is rho_solid times the body's volume; a cylinder longer than the domain has less volume inside it
                 for d in "xyz":
                     length = self.get(f"patch_ib({i})%length_{d}", 0.0) or 0.0
@@ -1151,6 +1178,7 @@ class CaseValidator:
         # -1 (auto, the default) is resolved at start-up and never refused; the checks below apply to an explicit N > 0
         ib_mass_relax = self.get("ib_mass_relax", 0)
         self.prohibit(ib_mass_relax > 0 and not ib, "ib_mass_relax requires ib to be enabled")
+        self.prohibit(self.get("ib_stop_x") is not None and not ib, "ib_stop_x requires ib to be enabled")
         self.prohibit(ib_mass_relax > 0 and self.get("igr", "F") == "T", "ib_mass_relax is not supported with igr")
         self.prohibit(ib_mass_relax > 0 and self.get("model_eqns", 2) != 2, "ib_mass_relax requires model_eqns = 2")
         self.prohibit(ib_mass_relax > 0 and self.get("bubbles_euler", "F") == "T", "ib_mass_relax is not supported with bubbles")

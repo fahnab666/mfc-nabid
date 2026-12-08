@@ -428,6 +428,8 @@ module m_derived_types
         real(wp), dimension(1:3) :: force, torque  !< vectors for the computed force and torque values applied to an IB
         !> Last step's gasification rate and face mass out [kg/s], and fluid heat in [W] (ib_heat_wrt; per unit depth in 2D)
         real(wp) :: mdot, mdot_face, qdot
+        !> Without chemistry: the conducted (Fourier) part of that heat, and the viscous work on the wall in the body's frame [W]
+        real(wp) :: qdot_cond, qdot_visc
         !> ib_mass_relax bank: set from a restart, advanced by the owner rank, moved with the body at a handoff
         real(wp)                 :: mass_bank
         real(wp), dimension(1:3) :: vel

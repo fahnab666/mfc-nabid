@@ -701,6 +701,8 @@ contains
             end if
             call nvtxEndRange
             if (ib .and. chemistry .and. chem_params%diffusion) call s_ibm_set_conduction_temperature(q_T_sf)
+            ! Without chemistry: the mirrored temperature of isothermal IB ghosts (thermal_bc = 1), for the Fourier flux only
+            if (ib .and. .not. chemistry .and. heat_conduction) call s_ibm_set_conduction_temperature(q_T_sf)
 
             call nvtxStartRange("RHS-COMMUNICATION")
             call s_populate_variables_buffers(bc_type, q_prim_qp%vf, pb_in, mv_in, q_T_sf, skip_mpi=amr_cons_ghosts_valid)
@@ -962,6 +964,7 @@ contains
         ! The face fluxes are formed: the ghosts' own temperatures back for the reaction source and the split chemistry (the set
         ! call is inside the .not. igr conversion above, and ib is not supported with igr)
         if (ib .and. chemistry .and. chem_params%diffusion .and. .not. igr) call s_ibm_restore_conduction_temperature(q_T_sf)
+        if (ib .and. .not. chemistry .and. heat_conduction .and. .not. igr) call s_ibm_restore_conduction_temperature(q_T_sf)
 
         if (particles_lagrange) then
             call nvtxStartRange("RHS-EL-PARTICLES-DYN")
