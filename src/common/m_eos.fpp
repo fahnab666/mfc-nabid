@@ -30,7 +30,8 @@ module m_eos
     use m_derived_types
     use m_global_parameters_common
     use m_mpi_common, only: s_prohibit_abort
-    use m_constants, only: eos_ideal_gas, eos_mie_gruneisen, eos_jwl, eos_vinet, eos_rk4_steps, ode_isentrope, &
+    use m_jwl_pt, only: jwl_pt_parameters, s_pt_law
+    use m_constants, only: eos_ideal_gas, eos_stiffened_gas, eos_mie_gruneisen, eos_jwl, eos_vinet, eos_rk4_steps, ode_isentrope, &
         & ode_reference_temperature, sgm_eps, verysmall, dflt_real
 
     implicit none
@@ -41,7 +42,13 @@ module m_eos
         & s_compute_speed_of_sound_avg, s_initialize_eos_module, s_finalize_eos_module, f_pressure, f_bulk_modulus, &
         & f_relativistic_enthalpy, f_isentrope_exponent, f_isentrope_pressure, f_sg_thermal, f_mixture_temperature, &
         & f_is_state_dependent, s_phase_coefficients, s_phase_pressure_on_isentrope, s_phase_temperature, s_phase_density, &
-        & s_phase_density_on_isentrope, s_phase_internal_energy, s_phase_bulk_modulus
+        & s_phase_density_on_isentrope, s_phase_internal_energy, s_phase_bulk_modulus, s_jwl_pt_material, jwl_mix_j, jwl_mix_a, &
+        & jwl_mix_material
+
+    !> JWL fluid, ambient fluid and their constituent data for a closed-form closure (jwl_closure > 0); zero indices otherwise.
+    integer                 :: jwl_mix_j = 0, jwl_mix_a = 0
+    type(jwl_pt_parameters) :: jwl_mix_material
+    $:GPU_DECLARE(create='[jwl_mix_j, jwl_mix_a, jwl_mix_material]')
 
 contains
 
@@ -91,9 +98,40 @@ contains
                    & "This case's equations of state do not match the ones this binary was built for. Rebuild with this case.")
         nvhpc_omp_state_dependent_eos = state_dependent
         $:GPU_UPDATE(device='[nvhpc_omp_state_dependent_eos]')
+        if (jwl_closure > 0) then
+            @:PROHIBIT(.not. state_dependent .or. num_fluids /= 2, 'jwl_closure needs two fluids, one of them JWL.')
+            jwl_mix_j = 0
+            do i = 1, num_fluids
+                if (eoss(i) == eos_jwl) jwl_mix_j = i
+            end do
+            @:PROHIBIT(jwl_mix_j == 0, 'jwl_closure needs one JWL fluid.')
+            jwl_mix_a = 3 - jwl_mix_j
+            @:PROHIBIT(eoss(jwl_mix_a) /= eos_ideal_gas .and. eoss(jwl_mix_a) /= eos_stiffened_gas, &
+                       & 'jwl_closure needs an ideal or stiffened ambient fluid.')
+            @:PROHIBIT(any(cvs <= 0._wp), 'jwl_closure needs positive heat capacities.')
+            call s_jwl_pt_material(jwl_mix_j, jwl_mix_a, jwl_mix_material)
+            $:GPU_UPDATE(device='[jwl_mix_j, jwl_mix_a, jwl_mix_material]')
+        end if
         $:GPU_UPDATE(device='[gammas, isentrope_n, pi_infs, isentrope_B, cvs, qvs, qvps, eoss, eos_coeffs]')
 
     end subroutine s_initialize_eos_module
+
+    !> Constituent data of the JWL fluid j and the ideal or stiffened fluid a, in the energy and temperature convention of m_jwl_pt.
+    impure subroutine s_jwl_pt_material(j, a, mat)
+
+        integer, intent(in)                  :: j, a
+        type(jwl_pt_parameters), intent(out) :: mat
+
+        mat%a = eos_coeffs(j)%a; mat%b = eos_coeffs(j)%b
+        mat%r1 = eos_coeffs(j)%r1; mat%r2 = eos_coeffs(j)%r2
+        mat%omega = eos_coeffs(j)%gruneisen0; mat%rho0 = eos_coeffs(j)%rho0
+        mat%t0 = eos_coeffs(j)%t0
+        mat%cv_j = cvs(j); mat%cv_a = cvs(a)
+        mat%gamma_a = 1._wp/gammas(a)
+        mat%pi_a = isentrope_B(a)
+        mat%qv_j = qvs(j); mat%qv_a = qvs(a)
+
+    end subroutine s_jwl_pt_material
 
     !> Deallocate the fluid property arrays allocated in s_initialize_eos_module.
     impure subroutine s_finalize_eos_module()
@@ -601,6 +639,7 @@ contains
         real(wp), intent(out) :: rho_K, gamma_K, pi_inf_K, qv_K
         real(wp)              :: gamma_i, pi_inf_i, dpi_i, dgamma_i
         real(wp)              :: rho_i, alpha_i, alpha_rho_i
+        real(wp)              :: mj, ma, cm, ob, ecv, pcw, spi
         integer               :: i  !< Loop iterator over fluids
 
         ! The bubbly closure is written for one carrier liquid, which keeps its own coefficients
@@ -629,6 +668,16 @@ contains
                 pi_inf_K = pi_inf_K + alpha_K(i)*pi_inf_i
                 qv_K = qv_K + alpha_rho_K(i)*qvs(i)
             end do
+            ! Closed-form closure: one law in (rho, Y, e) for the cell, p = ob (rho e - ecv) + pcw - (1 + ob) spi; the volume
+            ! fractions are not used.
+            if (any_state_dependent_eos .and. jwl_closure > 0) then
+                mj = max(alpha_rho_K(jwl_mix_j), 0._wp); ma = max(alpha_rho_K(jwl_mix_a), 0._wp)
+                if (mj + ma > 0._wp) then
+                    call s_pt_law(jwl_closure, mj, ma, jwl_mix_material, cm, ob, ecv, pcw, spi, dpi_i)
+                    gamma_K = 1._wp/ob
+                    pi_inf_K = ecv - (pcw - (1._wp + ob)*spi)/ob
+                end if
+            end if
         end if
 
     end subroutine s_compute_mixture_coefficients
@@ -692,6 +741,7 @@ contains
         #:endif
         real(wp) :: alf  !< Subgrid void fraction; dilute by construction
         real(wp) :: blkmod_q, alpha_q, alpha_rho_q, gamma_q, pi_inf_q
+        real(wp) :: mj, ma, cm, ob, ecv, pcw, spi, dpi
         integer  :: q
 
         if (chemistry) then  ! Reacting mixture sound speed
@@ -701,7 +751,12 @@ contains
         else
             ! Every case below is a bulk modulus over a density. The equation of state enters
             ! only through f_bulk_modulus; the cases differ in how the phases are mixed.
-            if (any_state_dependent_eos .and. present(alpha_rho)) then  ! frozen mixing: each phase's modulus at its own density
+            if (any_state_dependent_eos .and. jwl_closure > 0 .and. present(alpha_rho)) then  ! closed-form closure: one law
+                mj = max(alpha_rho(jwl_mix_j), 0._wp); ma = max(alpha_rho(jwl_mix_a), 0._wp)
+                dpi = 0._wp
+                if (mj + ma > 0._wp) call s_pt_law(jwl_closure, mj, ma, jwl_mix_material, cm, ob, ecv, pcw, spi, dpi)
+                c = f_c2_from_coefficients(rho, pres, gamma, pi_inf, dpi, 0._wp)
+            else if (any_state_dependent_eos .and. present(alpha_rho)) then  ! frozen mixing: each phase's modulus at its own density
                 c = 0._wp
                 $:GPU_LOOP(parallelism='[seq]')
                 do q = 1, num_fluids

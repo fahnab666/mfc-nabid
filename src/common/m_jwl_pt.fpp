@@ -13,7 +13,14 @@ module m_jwl_pt
     implicit none
 
     private
-    public :: jwl_pt_parameters, s_jwl_pt_equilibrium, s_jwl_pt_equilibrium_matrix, s_pt_cw_guess, s_jwl_wall_density
+    public :: jwl_pt_parameters, s_jwl_pt_equilibrium, s_jwl_pt_equilibrium_matrix, s_pt_cw_guess, s_jwl_wall_density, &
+        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law
+
+    !> Volume-fraction rules (jwl_pt_start): the Fast PT start, or with jwl_pt_rule the closure itself.
+    integer, parameter, public :: pt_rule_default = 0, pt_rule_cw = 1, pt_rule_cws = 2, pt_rule_tsg_rho = 3, pt_rule_tsg_cw = 4, &
+        & pt_rule_tsg_cws = 5, pt_rule_ed = 6, pt_rule_sg = 7
+    !> Closed forms with their own (p, T) (s_pt_closed_form): composition weighted, equal density, additive (Dalton).
+    integer, parameter, public :: pt_law_cw = 1, pt_law_ed = 2, pt_law_additive = 3
 
     !> Constituent data in the same energy and temperature convention as m_eos.
     type jwl_pt_parameters
@@ -64,7 +71,7 @@ contains
         omega = mat%gamma_a + weight*(mat%omega - mat%gamma_a)
         pihat = (1._wp - weight)*mat%pi_a
         call s_pt_curve(rho, mat, ec, pc, dpc)
-        pres = weight*(pc - omega*rho*ec) + omega*rho*e - (mat%gamma_a + 1._wp)*pihat
+        pres = weight*(pc - omega*rho*ec) + omega*rho*e - (omega + 1._wp)*pihat
         temp = (rho*(e - weight*ec) - pihat)/(mj*mat%cv_j + ma*mat%cv_a)
         if (.not. (ieee_is_finite(pres) .and. ieee_is_finite(temp))) return
         if (.not. (temp > 0._wp .and. pres + mat%pi_a > 0._wp)) return
@@ -74,6 +81,227 @@ contains
         ok = ieee_is_finite(alpha) .and. alpha > epsilon(1._wp) .and. alpha < 1._wp - epsilon(1._wp)
 
     end subroutine s_pt_cw_guess
+
+    !> Heat capacity cm and thermal-pressure coefficients am (products) and bm (ambient), per unit volume, and the internal energy
+    !! re without the formation energies.
+    subroutine s_pt_coefficients(mj, ma, rhoe, mat, cm, am, bm, re)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: cm, am, bm, re
+
+        cm = mj*mat%cv_j + ma*mat%cv_a
+        am = mj*mat%omega*mat%cv_j
+        bm = ma*mat%gamma_a*mat%cv_a
+        re = rhoe - mj*mat%qv_j - ma*mat%qv_a
+
+    end subroutine s_pt_coefficients
+
+    !> One law p = ob (re - ecv) + pcw - (1 + ob) spi of a closed form, with T = (re - ecv - spi)/cm and dpi the density derivative
+    !! of its stiffness term at fixed composition. CW takes the cold terms at rho weighted by the heat-capacity share w, equal
+    !! density weights them by Y, and the additive rule takes them at the partial density m_j.
+    subroutine s_pt_law(law, mj, ma, mat, cm, ob, ecv, pcw, spi, dpi)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        integer, intent(in)                 :: law
+        real(wp), intent(in)                :: mj, ma
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: cm, ob, ecv, pcw, spi, dpi
+        real(wp)                            :: rho, rc, weight, wp_cold, k, ec, pc, dpc
+
+        rho = mj + ma
+        cm = mj*mat%cv_j + ma*mat%cv_a
+        ob = (mj*mat%omega*mat%cv_j + ma*mat%gamma_a*mat%cv_a)/cm
+        select case (law)
+        case (pt_law_cw)
+            weight = mj*mat%cv_j/cm; wp_cold = weight; rc = rho; k = 1._wp; spi = (1._wp - weight)*mat%pi_a
+        case (pt_law_ed)
+            weight = mj/rho; wp_cold = weight; rc = rho; k = 1._wp; spi = (ma/rho)*mat%pi_a
+        case default
+            weight = mj/rho; wp_cold = 1._wp; rc = mj; k = weight; spi = mat%pi_a
+        end select
+        ecv = 0._wp; pcw = 0._wp; dpi = 0._wp
+        if (mj > 0._wp) then
+            call s_pt_curve(rc, mat, ec, pc, dpc)
+            ecv = weight*rho*ec
+            pcw = wp_cold*pc
+            dpi = weight*(ec + pc/rc) - wp_cold*k*dpc/ob
+        end if
+
+    end subroutine s_pt_law
+
+    !> Pressure and temperature of a closed form (pt_law_*).
+    subroutine s_pt_closed_form(law, mj, ma, rhoe, mat, pres, temp, ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        integer, intent(in)                 :: law
+        real(wp), intent(in)                :: mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: pres, temp
+        logical, intent(out)                :: ok
+        real(wp)                            :: cm, ob, ecv, pcw, spi, dpi, re
+
+        call s_pt_law(law, mj, ma, mat, cm, ob, ecv, pcw, spi, dpi)
+        re = rhoe - mj*mat%qv_j - ma*mat%qv_a
+        pres = ob*(re - ecv) + pcw - (1._wp + ob)*spi
+        temp = (re - ecv - spi)/cm
+        ok = ieee_is_finite(pres) .and. ieee_is_finite(temp) .and. temp > 0._wp .and. pres > 0._wp
+
+    end subroutine s_pt_closed_form
+
+    !> Exact representation at an assigned split: T from the energy and p = aj p_j + aa p_a at that T.
+    subroutine s_pt_assigned_state(mj, ma, rhoe, mat, aj, aa, pres, temp, ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: mj, ma, rhoe, aj, aa
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: pres, temp
+        logical, intent(out)                :: ok
+        real(wp)                            :: cm, am, bm, re, ec, pc, dpc
+
+        call s_pt_coefficients(mj, ma, rhoe, mat, cm, am, bm, re)
+        call s_pt_curve(mj/aj, mat, ec, pc, dpc)
+        temp = (re - mj*ec - mat%pi_a*aa)/cm
+        pres = aj*pc + (am + bm)*temp - mat%pi_a*aa
+        ok = ieee_is_finite(pres) .and. ieee_is_finite(temp) .and. temp > 0._wp .and. pres > 0._wp
+
+    end subroutine s_pt_assigned_state
+
+    !> CWS: CW with the ambient volume fraction s = bm T/(p + pi) solved together with T and p. s is the smaller root of (1 + ob) pi
+    !! s^2 - (K + bm pi/cm) s + bm E/cm = 0, E = re - w rho e_c(rho), K = pi + ob E + w p_c(rho).
+    subroutine s_pt_cws_fraction(mj, ma, rhoe, mat, aj, aa, ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: aj, aa
+        logical, intent(out)                :: ok
+        real(wp)                            :: cm, am, bm, re, weight, ob, ec, pc, dpc, en, kk, qa, qb, qc, disc, temp, pres
+
+        aj = 0._wp; aa = 0._wp; ok = .false.
+        call s_pt_coefficients(mj, ma, rhoe, mat, cm, am, bm, re)
+        weight = mj*mat%cv_j/cm; ob = (am + bm)/cm
+        call s_pt_curve(mj + ma, mat, ec, pc, dpc)
+        en = re - weight*(mj + ma)*ec
+        kk = mat%pi_a + ob*en + weight*pc
+        qa = (1._wp + ob)*mat%pi_a; qb = kk + bm*mat%pi_a/cm; qc = bm*en/cm
+        disc = qb*qb - 4._wp*qa*qc
+        if (.not. (en > 0._wp .and. disc >= 0._wp .and. qb > 0._wp)) return
+        aa = 2._wp*qc/(qb + sqrt(disc))
+        aj = 1._wp - aa
+        temp = (en - mat%pi_a*aa)/cm
+        pres = kk - qa*aa - mat%pi_a
+        ok = ieee_is_finite(aa) .and. aa > 0._wp .and. aa < 1._wp .and. temp > 0._wp .and. pres + mat%pi_a > 0._wp
+
+    end subroutine s_pt_cws_fraction
+
+    !> Tangent stiffened gas: the products cold energy replaced by its tangent at density rhohat. The larger root of A2 aj^2 + B1 aj
+    !! + C0 = 0 is the only one in (0, 1) with positive model temperature; aa comes from the same quadratic in 1 - aj.
+    subroutine s_pt_tsg_fraction(rhohat, mj, ma, rhoe, mat, aj, aa, ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: rhohat, mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: aj, aa
+        logical, intent(out)                :: ok
+        real(wp)                            :: cm, am, bm, re, ec, pc, dpc, qq, kk, a2, b1, c0, sq, b1s, c0s
+
+        aj = 0._wp; aa = 0._wp; ok = .false.
+        call s_pt_coefficients(mj, ma, rhoe, mat, cm, am, bm, re)
+        call s_pt_curve(rhohat, mat, ec, pc, dpc)
+        qq = pc + mat%pi_a
+        kk = re - mj*(ec + pc/rhohat) - mat%pi_a
+        if (.not. (kk + qq > 0._wp .and. qq > 0._wp .and. ieee_is_finite(kk))) return
+        a2 = qq*(am + bm + cm); b1 = (am + bm)*kk - qq*(am + cm); c0 = -am*kk
+        sq = sqrt(b1*b1 - 4._wp*a2*c0)
+        if (b1 <= 0._wp) then
+            aj = (-b1 + sq)/(2._wp*a2)
+        else
+            aj = -2._wp*c0/(b1 + sq)
+        end if
+        b1s = -(2._wp*a2 + b1); c0s = a2 + b1 + c0
+        sq = sqrt(b1s*b1s - 4._wp*a2*c0s)
+        if (b1s < 0._wp) then
+            aa = 2._wp*c0s/(-b1s + sq)
+        else
+            aa = (-b1s - sq)/(2._wp*a2)
+        end if
+        ok = ieee_is_finite(aj) .and. ieee_is_finite(aa) .and. aj > 0._wp .and. aj < 1._wp .and. aa > 0._wp .and. aa < 1._wp
+
+    end subroutine s_pt_tsg_fraction
+
+    !> Root of the problem without the cold curve (the stiffened-gas start 1 - s_SG; alpha_0 = am/(am + bm) for an ideal ambient).
+    subroutine s_pt_sg_fraction(mj, ma, rhoe, mat, aj, aa, ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: aj, aa
+        logical, intent(out)                :: ok
+        real(wp)                            :: cm, am, bm, re, qa, qb, qc, bb, cc, sq
+
+        call s_pt_coefficients(mj, ma, rhoe, mat, cm, am, bm, re)
+        if (mat%pi_a == 0._wp) then
+            aj = am/(am + bm); aa = bm/(am + bm)
+        else
+            qa = mat%pi_a*(cm + am + bm); qb = mat%pi_a*(cm + bm) + (am + bm)*re; qc = bm*re
+            aa = 2._wp*qc/(qb + sqrt(qb*qb - 4._wp*qa*qc))
+            aj = 1._wp - aa
+            if (aa >= 0.5_wp) then
+                ! alpha small: take it from the same quadratic written in alpha, so that it keeps its digits
+                bb = qb - 2._wp*qa; cc = am*(mat%pi_a - re); sq = sqrt(bb*bb - 4._wp*qa*cc)
+                if (bb > 0._wp) then
+                    aj = 2._wp*cc/(-bb - sq)
+                else
+                    aj = (-bb + sq)/(2._wp*qa)
+                end if
+            end if
+        end if
+        ok = ieee_is_finite(aj) .and. ieee_is_finite(aa) .and. aj > 0._wp .and. aj < 1._wp .and. aa > 0._wp .and. aa < 1._wp
+
+    end subroutine s_pt_sg_fraction
+
+    !> Volume fractions of a rule (pt_rule_*); ok is false where the rule has no admissible fraction.
+    subroutine s_pt_rule_fraction(rule, mj, ma, rhoe, mat, aj, aa, ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        integer, intent(in)                 :: rule
+        real(wp), intent(in)                :: mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: aj, aa
+        logical, intent(out)                :: ok
+        real(wp)                            :: rhohat
+
+        aj = 0._wp; aa = 0._wp; ok = .false.
+        if (.not. (mj > 0._wp .and. ma > 0._wp)) return
+        select case (rule)
+        case (pt_rule_cw)
+            call s_pt_cw_guess(mj, ma, rhoe, mat, aj, ok)
+            aa = 1._wp - aj
+        case (pt_rule_cws)
+            call s_pt_cws_fraction(mj, ma, rhoe, mat, aj, aa, ok)
+        case (pt_rule_tsg_rho, pt_rule_tsg_cw, pt_rule_tsg_cws)
+            rhohat = mj + ma
+            if (rule == pt_rule_tsg_cw) call s_pt_cw_guess(mj, ma, rhoe, mat, aj, ok)
+            if (rule == pt_rule_tsg_cws) call s_pt_cws_fraction(mj, ma, rhoe, mat, aj, aa, ok)
+            if (ok) rhohat = mj/aj
+            call s_pt_tsg_fraction(rhohat, mj, ma, rhoe, mat, aj, aa, ok)
+        case (pt_rule_ed)
+            aj = mj/(mj + ma); aa = ma/(mj + ma); ok = .true.
+        case (pt_rule_sg)
+            call s_pt_sg_fraction(mj, ma, rhoe, mat, aj, aa, ok)
+        end select
+
+    end subroutine s_pt_rule_fraction
 
     !> Damped isothermal wall-density inverse with a checked pressure residual.
     subroutine s_jwl_wall_density(rho_from, p_from, p_to, mat, rho_to, ok)
@@ -283,7 +511,7 @@ contains
     end subroutine s_pt_single_phase
 
     !> Safeguarded Newton in x from x0: steps limited to 4 and halved until |p_j - p_a| decreases.
-    subroutine s_pt_newton(x0, limit, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
+    subroutine s_pt_newton(x0, limit, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, nit)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -291,6 +519,7 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok
+        integer, intent(inout)              :: nit
         real(wp)                            :: x, candidate, dx, pj, pa, residual, derivative, fc, dc
         integer                             :: it, inner
 
@@ -298,6 +527,7 @@ contains
         do it = 1, 24
             call s_pt_accept(x, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
             if (ok) return
+            nit = nit + 1
             call s_pt_trial(x, mj, ma, rhoe, mat, aj, aa, temp, pj, pa, residual, derivative)
             if (.not. ieee_is_finite(derivative) .or. derivative == 0._wp) return
             dx = max(-4._wp, min(4._wp, residual/derivative))
@@ -388,19 +618,39 @@ contains
 
     end subroutine s_pt_scan
 
-    !> Fast PT: keep the existing split if it is in equilibrium; else the CW predictor behind the residual gate; else a safeguarded
-    !! Newton in x = ln(alpha_j/alpha_a); else a bracketed scan. Mass and energy are conserved and failure is explicit.
-    subroutine s_jwl_pt_equilibrium(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok)
+    !> Start of the PT solve. The default is the CW split, or TSG(CWS) for a stiffened ambient, where CW often has no split.
+    pure integer function f_pt_start(start, mat)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        integer, intent(in)                 :: start
+        type(jwl_pt_parameters), intent(in) :: mat
+
+        f_pt_start = start
+        if (start == pt_rule_default .and. mat%pi_a > 0._wp) f_pt_start = pt_rule_tsg_cws
+
+    end function f_pt_start
+
+    !> Fast PT: keep the existing split if it is in equilibrium; else the predictor behind the residual gate; else a safeguarded
+    !! Newton in x = ln(alpha_j/alpha_a); else a bracketed scan. Mass and energy are conserved and failure is explicit. The default
+    !! start gates the CW split and iterates from the carried split (else alpha_j = Y); any other start (pt_rule_*) gates and
+    !! iterates from that rule's split. nit counts Newton updates (the gate counts one, the scan 128).
+    subroutine s_jwl_pt_equilibrium(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
         real(wp), intent(in)                :: mj, ma, rhoe, alpha_guess
+        integer, intent(in)                 :: start
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok
-        real(wp)                            :: limit, x0, alpha_cw
+        integer, intent(out)                :: nit
+        real(wp)                            :: limit, x0, alpha_cw, aj0, aa0
         logical                             :: done, cw_ok
+        integer                             :: rule
 
+        nit = 0
+        rule = f_pt_start(start, mat)
         call s_pt_single_phase(mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, done)
         if (done) return
         x0 = log(mj) - log(ma)
@@ -409,48 +659,71 @@ contains
             call s_pt_accept(x0, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
             if (ok) return
         end if
-        call s_pt_cw_guess(mj, ma, rhoe, mat, alpha_cw, cw_ok)
-        if (cw_ok) then
-            x0 = log(alpha_cw) - log(1._wp - alpha_cw)
-            call s_pt_gate(x0, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
-            if (ok) return
+        if (rule == pt_rule_default) then
+            call s_pt_cw_guess(mj, ma, rhoe, mat, alpha_cw, cw_ok)
+            if (cw_ok) then
+                x0 = log(alpha_cw) - log(1._wp - alpha_cw)
+                nit = 1
+                call s_pt_gate(x0, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
+                if (ok) return
+            end if
+        else
+            call s_pt_rule_fraction(rule, mj, ma, rhoe, mat, aj0, aa0, cw_ok)
+            if (cw_ok) then
+                x0 = log(aj0) - log(aa0)
+                nit = 1
+                call s_pt_gate(x0, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
+                if (ok) return
+            end if
         end if
         ! The volume coordinate has no subtraction of nearly equal densities and no dimensional floor.
         limit = -2.5_wp*log(epsilon(1._wp))
         x0 = max(-limit, min(limit, x0))
-        call s_pt_newton(x0, limit, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
-        if (.not. ok) call s_pt_scan(x0, limit, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
+        call s_pt_newton(x0, limit, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, nit)
+        if (.not. ok) then
+            nit = nit + 128
+            call s_pt_scan(x0, limit, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
+        end if
 
     end subroutine s_jwl_pt_equilibrium
 
     !> Full PT equilibrium in (rho_j, rho_a, T, p) by a scaled 4x4 Newton system: from the given volume fraction, then, if that
     !! fails or none is usable, from the CW predictor (else alpha_j = Y_j).
-    subroutine s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok)
+    subroutine s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
         real(wp), intent(in)                :: mj, ma, rhoe, alpha_guess
+        integer, intent(in)                 :: start
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok
-        real(wp)                            :: alpha_cw
+        integer, intent(out)                :: nit
+        real(wp)                            :: alpha_cw, aa0
         logical                             :: done, cw_ok
+        integer                             :: rule
 
+        nit = 0
+        rule = f_pt_start(start, mat)
         call s_pt_single_phase(mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, done)
         if (done) return
         if (alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
-            call s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok)
+            call s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok, nit)
             if (ok) return
         end if
-        call s_pt_cw_guess(mj, ma, rhoe, mat, alpha_cw, cw_ok)
+        if (rule == pt_rule_default) then
+            call s_pt_cw_guess(mj, ma, rhoe, mat, alpha_cw, cw_ok)
+        else
+            call s_pt_rule_fraction(rule, mj, ma, rhoe, mat, alpha_cw, aa0, cw_ok)
+        end if
         if (.not. cw_ok) alpha_cw = mj/(mj + ma)
-        call s_pt_matrix_newton(mj, ma, rhoe, alpha_cw, mat, pres, temp, aj, aa, c2, ok)
+        call s_pt_matrix_newton(mj, ma, rhoe, alpha_cw, mat, pres, temp, aj, aa, c2, ok, nit)
 
     end subroutine s_jwl_pt_equilibrium_matrix
 
     !> Damped 4x4 Newton from the split alpha_guess. Every iterate is tested with the Fast PT acceptance, so the pressure tolerance
     !! is relative to p and the returned state conserves energy exactly.
-    subroutine s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok)
+    subroutine s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok, nit)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -458,6 +731,7 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok
+        integer, intent(inout)              :: nit
         real(wp)                            :: rho, x(4), f(4), jac(4, 4), step(4), trial(4), ft(4), jt(4, 4)
         real(wp)                            :: tscale, scale, norm0, norm1, damp, aguess, pj, pa, residual, derivative
         integer                             :: it, ls
@@ -474,6 +748,7 @@ contains
         do it = 1, 2000
             call s_pt_accept(log(mj*x(2)) - log(ma*x(1)), mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
             if (ok) return
+            nit = nit + 1
             call s_pt_matrix_system(x, mj, ma, rhoe, mat, rho, tscale, scale, f, jac)
             norm0 = maxval(abs(f))
             if (.not. ieee_is_finite(norm0)) return

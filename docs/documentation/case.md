@@ -1325,6 +1325,8 @@ The parameters are optionally used to define initial velocity profiles and pertu
 | `relax_model`          | Integer | Phase change model: [5] pT-equilibrium; [6] pTg-equilibrium; [7] JWL matrix pT-equilibrium |
 | `palpha_eps`           | Real    | tolerance of the Newton Solver to activate pT-equilibrium  |
 | `ptgalpha_eps`         | Real    | tolerance of the Newton Solver to activate pTg-equilibrium |
+| `jwl_pt_start`         | Integer | Start of the JWL pT solve: [0] default (CW, or TSG(CWS) for a stiffened ambient); [1] CW; [2] CWS; [3] TSG(rho); [4] TSG(CW); [5] TSG(CWS); [6] equal density; [7] stiffened-gas root |
+| `jwl_closure`          | Integer | Closed-form JWL mixture closure with `relax = F`: [0] none; [1] CW; [2] equal density; [3] additive |
 
 - `relax` Activates the Phase Change model.
 
@@ -1333,6 +1335,10 @@ The parameters are optionally used to define initial velocity profiles and pertu
 - `palpha_eps` Specifies the tolerance for the Newton Solvers used in the pT-equilibrium model.
 
 - `ptgalpha_eps` Specifies the tolerance used for the Newton Solvers used in the pTg-equilibrium model.
+
+- `jwl_pt_start` Selects the volume fraction that starts the JWL pT solve (`relax_model = 5` or `7`). A split carried from the previous step is tried first. The default [0] gates the composition-weighted (CW) split for an ideal-gas ambient and the tangent stiffened gas at the CWS split, TSG(CWS), for a stiffened ambient, where the CW split often does not exist.
+
+- `jwl_closure` Replaces the per-phase JWL and ambient laws by one closed-form mixture law in (rho, Y, e) for two fluids with `model_eqns = 2`: [1] composition-weighted (CW), [2] equal density, [3] additive (each material at its partial density and the common temperature). It cannot be combined with relaxation, IBM, heat conduction or characteristic boundaries.
 
 #### JWL pressure-temperature equilibrium
 

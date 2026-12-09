@@ -1242,7 +1242,7 @@ contains
         $:GPU_UPDATE(device='[muscl_eps]')
         $:GPU_UPDATE(device='[dir_idx, dir_flg, dir_idx_tau, stress_perm]')
 
-        $:GPU_UPDATE(device='[relax, relax_model, palpha_eps, ptgalpha_eps]')
+        $:GPU_UPDATE(device='[relax, relax_model, palpha_eps, ptgalpha_eps, jwl_pt_start, jwl_closure]')
 
         accel_bf = 0._wp
         mpg_force = -mean_dpdx

@@ -356,6 +356,8 @@ contains
         model_eqns = dflt_int
         relax = .false.
         relax_model = dflt_int
+        jwl_pt_start = 0
+        jwl_closure = 0
         hypoelasticity = .false.
         cont_damage = .false.
         hyper_cleaning = .false.

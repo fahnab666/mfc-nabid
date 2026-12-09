@@ -38,11 +38,12 @@ real(c_{'float' if bits == 32 else 'double'}),intent(in)::x(18)
 real(c_{'float' if bits == 32 else 'double'}),intent(out)::y(6)
 type(jwl_pt_parameters)::mat
 logical::ok
+integer::nit
 mat=jwl_pt_parameters(x(5),x(6),x(7),x(8),x(9),x(10),x(11),x(12),x(13),x(14),x(15),x(16),x(17))
 if (nint(x(18))==7) then
- call s_jwl_pt_equilibrium_matrix(x(1),x(2),x(3),x(4),mat,y(1),y(2),y(3),y(4),y(5),ok)
+ call s_jwl_pt_equilibrium_matrix(x(1),x(2),x(3),x(4),pt_rule_default,mat,y(1),y(2),y(3),y(4),y(5),ok,nit)
 else
- call s_jwl_pt_equilibrium(x(1),x(2),x(3),x(4),mat,y(1),y(2),y(3),y(4),y(5),ok)
+ call s_jwl_pt_equilibrium(x(1),x(2),x(3),x(4),pt_rule_default,mat,y(1),y(2),y(3),y(4),y(5),ok,nit)
 end if
 y(6)=merge(1.,0.,ok)
 end subroutine
@@ -320,7 +321,7 @@ def test_composition_weighted_guess_with_offsets_and_stiffened_gas(solve):
     e -= (mj * mat[11] + ma * mat[12]) / rho
     v, tref = mat[5] / rho, mat[6] * (rho / mat[5]) ** mat[4]
     ea, eb = mat[0] * np.exp(-mat[2] * v), mat[1] * np.exp(-mat[3] * v)
-    pcw = weight * (ea * (1 - omega / (mat[2] * v)) + eb * (1 - omega / (mat[3] * v)) + (omega - mat[4]) * rho * mat[7] * tref) + omega * rho * e - (mat[9] + 1) * pihat
+    pcw = weight * (ea * (1 - omega / (mat[2] * v)) + eb * (1 - omega / (mat[3] * v)) + (omega - mat[4]) * rho * mat[7] * tref) + omega * rho * e - (omega + 1) * pihat
     tcw = (e - weight * ((ea / mat[2] + eb / mat[3]) / mat[5] - mat[7] * tref) - pihat / rho) * rho / (mj * mat[7] + ma * mat[8])
     expected = 1 - ma * mat[9] * mat[8] * tcw / (pcw + mat[10])
     guess, valid = solve.cw_guess(mj, ma, energy, mat)

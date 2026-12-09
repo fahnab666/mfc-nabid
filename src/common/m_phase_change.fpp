@@ -14,7 +14,7 @@ module m_phase_change
     use m_variables_conversion
     use m_eos
     use m_jwl_pt, only: jwl_pt_parameters, s_jwl_pt_equilibrium, s_jwl_pt_equilibrium_matrix
-    use m_mpi_common, only: s_prohibit_abort
+    use m_mpi_common, only: s_prohibit_abort, s_mpi_allreduce_sum, s_mpi_allreduce_max
     use ieee_arithmetic
     use m_helper_basic
     use m_constants, only: model_eqns_5eq, model_eqns_6eq, eos_jwl, eos_ideal_gas, eos_stiffened_gas
@@ -38,6 +38,9 @@ module m_phase_change
     integer                 :: pt_jwl = 0, pt_ambient = 0
     type(jwl_pt_parameters) :: pt_material
     $:GPU_DECLARE(create='[pt_jwl, pt_ambient, pt_material]')
+
+    !> Rank-local JWL PT cost: mixed-cell solves, their Newton updates, the largest count, and wall time of the relaxation loop.
+    real(wp) :: pt_solves = 0._wp, pt_updates = 0._wp, pt_update_max = 0._wp, pt_seconds = 0._wp, pt_cells = 0._wp
 
 contains
 
@@ -72,14 +75,7 @@ contains
                    & 'JWL PT relaxation requires nonnegative jwl_t0 and jwl_b.')
         @:PROHIBIT(euler_lagrange .or. hypoelasticity .or. heat_conduction, &
                    & 'JWL PT relaxation does not support EL coupling, elasticity or heat conduction.')
-        pt_material%a = eos_coeffs(pt_jwl)%a; pt_material%b = eos_coeffs(pt_jwl)%b
-        pt_material%r1 = eos_coeffs(pt_jwl)%r1; pt_material%r2 = eos_coeffs(pt_jwl)%r2
-        pt_material%omega = eos_coeffs(pt_jwl)%gruneisen0; pt_material%rho0 = eos_coeffs(pt_jwl)%rho0
-        pt_material%t0 = eos_coeffs(pt_jwl)%t0
-        pt_material%cv_j = cvs(pt_jwl); pt_material%cv_a = cvs(pt_ambient)
-        pt_material%gamma_a = 1._wp/gammas(pt_ambient)
-        pt_material%pi_a = isentrope_B(pt_ambient)
-        pt_material%qv_j = qvs(pt_jwl); pt_material%qv_a = qvs(pt_ambient)
+        call s_jwl_pt_material(pt_jwl, pt_ambient, pt_material)
         @:PROHIBIT(pt_material%pi_a < 0._wp, 'JWL PT relaxation requires nonnegative ambient stiffness.')
         $:GPU_UPDATE(device='[pt_jwl, pt_ambient, pt_material]')
 
@@ -92,13 +88,18 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         type(integer_field), optional, intent(in)              :: ib_markers
         real(wp)                                               :: mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess
-        integer                                                :: j, k, l, i, failures
+        real(wp)                                               :: solves, updates, update_max
+        integer                                                :: j, k, l, i, failures, nit
+        integer(kind=8)                                        :: clock0, clock1, rate
         logical                                                :: converged, mask_ib, solid_cell
 
         failures = 0
+        solves = 0._wp; updates = 0._wp; update_max = 0._wp
         mask_ib = present(ib_markers)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, i, converged, solid_cell]', &
-                            & firstprivate='[mask_ib]', reduction='[[failures]]', reductionOp='[+]')
+        call system_clock(clock0, rate)
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, i, nit, converged, &
+                            & solid_cell]', firstprivate='[mask_ib]', reduction='[[failures], [solves, updates], [update_max]]', &
+                            & reductionOp='[+, +, MAX]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -117,9 +118,16 @@ contains
                         end if
                         guess = q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l)
                         if (relax_model == 7) then
-                            call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, guess, pt_material, pres, temp, aj, aa, c2, converged)
+                            call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, &
+                                                             & c2, converged, nit)
                         else
-                            call s_jwl_pt_equilibrium(mj, ma, rhoe, guess, pt_material, pres, temp, aj, aa, c2, converged)
+                            call s_jwl_pt_equilibrium(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, c2, &
+                                                      & converged, nit)
+                        end if
+                        if (mj > 0._wp .and. ma > 0._wp) then
+                            solves = solves + 1._wp
+                            updates = updates + real(nit, wp)
+                            update_max = max(update_max, real(nit, wp))
                         end if
                         if (converged) then
                             q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l) = aj
@@ -132,6 +140,10 @@ contains
             end do
         end do
         $:END_GPU_PARALLEL_LOOP()
+        call system_clock(clock1)
+        pt_seconds = pt_seconds + real(clock1 - clock0, wp)/real(rate, wp)
+        pt_cells = pt_cells + real((m + 1)*(n + 1)*(p + 1), wp)
+        pt_solves = pt_solves + solves; pt_updates = pt_updates + updates; pt_update_max = max(pt_update_max, update_max)
         @:PROHIBIT(failures > 0, 'JWL PT relaxation failed: no converged positive, hyperbolic equilibrium in one or more cells.')
 
     end subroutine s_relax_jwl_pt
@@ -572,6 +584,24 @@ contains
 
     !> Finalize the phase change module
     impure subroutine s_finalize_relaxation_solver_module
+
+        real(wp) :: solves, updates, update_max, seconds, cells
+
+        if (pt_jwl == 0) return
+        call s_mpi_allreduce_sum(pt_solves, solves)
+        call s_mpi_allreduce_sum(pt_updates, updates)
+        call s_mpi_allreduce_sum(pt_cells, cells)
+        call s_mpi_allreduce_max(pt_update_max, update_max)
+        call s_mpi_allreduce_max(pt_seconds, seconds)
+        if (proc_rank == 0) then
+            print '(A,I0,A,I0)', ' JWL PT relaxation: relax_model ', relax_model, ', jwl_pt_start ', jwl_pt_start
+            print '(A,ES12.5,A,ES12.5)', '   cells visited ', cells, ', mixed-cell solves ', solves
+            if (solves > 0._wp) print '(A,F10.4,A,I0)', '   Newton updates per solve: mean ', updates/solves, ', max ', &
+                & nint(update_max)
+            print '(A,ES12.5,A)', '   wall time in the relaxation loop (slowest rank) ', seconds, ' s'
+            if (cells > 0._wp) print '(A,ES12.5,A)', '   per cell visited (all ranks) ', seconds*real(num_procs, &
+                & wp)/cells*1.e9_wp, ' ns rank-time'
+        end if
 
     end subroutine s_finalize_relaxation_solver_module
 

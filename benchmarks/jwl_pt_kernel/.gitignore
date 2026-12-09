@@ -1,0 +1,5 @@
+build/
+cells_*.txt
+results_*_summary.txt
+results_*_errors.bin
+dump_*.txt

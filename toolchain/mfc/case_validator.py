@@ -1456,6 +1456,22 @@ class CaseValidator:
             for i in range(1, (self.get("num_fluids") or 0) + 1):
                 cv = self.get(f"fluid_pp({i})%cv")
                 self.prohibit(cv is None or cv <= 0, f"T_wrt = T needs fluid_pp({i})%cv > 0")
+        jwl_pt_start = self.get("jwl_pt_start", 0) or 0
+        jwl_closure = self.get("jwl_closure", 0) or 0
+        has_jwl_fluid = any(prefix == "jwl" for prefix in state_dependent.values())
+        self.prohibit(
+            jwl_pt_start != 0 and not (has_jwl_fluid and self.get("relax", "F") == "T" and self.get("relax_model") in (5, 7)),
+            "jwl_pt_start needs a JWL fluid and relax = T with relax_model = 5 or 7",
+        )
+        if jwl_closure != 0:
+            self.prohibit(not has_jwl_fluid or num_fluids != 2 or self.get("model_eqns") != 2, "jwl_closure needs two fluids, one JWL, and model_eqns = 2")
+            self.prohibit(self.get("relax", "F") == "T", "jwl_closure replaces PT relaxation: set relax = F")
+            self.prohibit(self.get("ib", "F") == "T", "jwl_closure is not yet wired into the IBM ghost state")
+            self.prohibit(self.get("heat_conduction", "F") == "T", "jwl_closure does not support heat conduction")
+            for d in ("x", "y", "z"):
+                for side in ("beg", "end"):
+                    bc = self.get(f"bc_{d}%{side}")
+                    self.prohibit(bc is not None and bc <= -5, "jwl_closure does not support characteristic (CBC) boundaries")
         if self.get("relax_model") == 7:
             self.prohibit(
                 self.get("relax", "F") != "T" or not any(prefix == "jwl" for prefix in state_dependent.values()),

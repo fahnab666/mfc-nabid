@@ -300,6 +300,11 @@ def get_value_label(param_name: str, value: int) -> str:
 
 # Parameter constraints (choices, min, max)
 CONSTRAINTS = {
+    "jwl_pt_start": {
+        "choices": [0, 1, 2, 3, 4, 5, 6, 7],
+        "value_labels": {0: "default (CW gate, carried split)", 1: "CW", 2: "CWS", 3: "TSG(rho)", 4: "TSG(CW)", 5: "TSG(CWS)", 6: "equal density", 7: "stiffened-gas start (alpha_0 in an ideal gas)"},
+    },
+    "jwl_closure": {"choices": [0, 1, 2, 3], "value_labels": {0: "off (per-phase law, PT if relax)", 1: "CW", 2: "equal density", 3: "additive (Dalton)"}},
     # Reconstruction
     "weno_order": {
         "choices": [0, 1, 3, 5, 7],
@@ -824,6 +829,10 @@ def _load():
 
     # Relativity
     _r("relativity", LOG, {"relativity"})
+
+    # JWL mixtures: Fast PT start and closed-form closures
+    _r("jwl_pt_start", INT, desc="Start of the JWL PT relaxation solve (relax_model 5 or 7)")
+    _r("jwl_closure", INT, desc="Closed-form JWL/ambient closure in place of PT relaxation")
 
     # Other (no specific feature tag)
     for n in [
@@ -1419,6 +1428,7 @@ _decl(
     "ptgalpha_eps",
 )
 
+_nv(_ALL, "jwl_pt_start", "jwl_closure")
 _nv(
     _ALL,
     "m",

@@ -33,6 +33,8 @@ _VALID_TARGETS = ("pre", "sim", "post")
 # Case-optimization parameters are emitted by generated_case_opt_decls.fpp; all
 # other names are emitted by generated_decls.fpp.
 SIM_GPU_DECL_VARS = {
+    "jwl_pt_start",
+    "jwl_closure",
     "ADC_kappa",
     "Bx0",
     "Ca",

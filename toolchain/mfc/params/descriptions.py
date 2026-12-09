@@ -207,6 +207,8 @@ DESCRIPTIONS = {
     # Additional simple params
     "thermal": "Thermal model selection",
     "relax_model": "Relaxation model type",
+    "jwl_pt_start": "Start of the JWL PT solve: 0 default (CW, TSG(CWS) if stiffened), 1 CW, 2 CWS, 3 TSG(rho), 4 TSG(CW), 5 TSG(CWS), 6 ED, 7 SG",
+    "jwl_closure": "Closed-form JWL mixture closure with relax off: 0 none, 1 CW, 2 equal density, 3 additive",
     "igr_order": "Implicit gradient reconstruction order",
     "poly_sigma": "Polydisperse distribution standard deviation",
     "sigma": "Surface tension coefficient",
