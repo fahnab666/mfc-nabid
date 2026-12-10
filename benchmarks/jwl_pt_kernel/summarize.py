@@ -27,10 +27,15 @@ def load(amb):
 
 
 out, lines = {}, []
-for amb in ("air", "water"):
+LABEL = {"air": "perfect-gas air", "water": "water", "eqair": "equilibrium air"}
+for amb in ("air", "water", "eqair"):
     rows = load(amb)
     out[amb] = rows
-    lines += [f'\n## TNT and {amb}, {rows[0]["cells"]} cells\n', "| Method | ns per cell | states returned | mean Newton | max Newton | median error | max error |", "|---|---|---|---|---|---|---|"]
+    lines += [
+        f'\n## TNT and {LABEL[amb]}, {rows[0]["cells"]} cells\n',
+        "| Method | ns per cell | states returned | mean Newton | max Newton | median error | max error |",
+        "|---|---|---|---|---|---|---|",
+    ]
     for r in rows:
         f = lambda x: "" if x is None else f"{x:.2e}"
         lines.append(f'| {r["method"]} | {r["ns_per_cell"]:.0f} | {r["returned"]} | {r["mean_newton"]:.2f} | {r["max_newton"]} | {f(r["err_median"])} | {f(r["err_max"])} |')

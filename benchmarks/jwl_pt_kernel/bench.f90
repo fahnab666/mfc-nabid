@@ -8,7 +8,7 @@ program bench
 
     implicit none
 
-    integer, parameter :: nmeth = 21
+    integer, parameter :: nmeth = 27
     character(len=24)  :: names(nmeth)
     type(jwl_pt_parameters) :: mat
     real(wp), allocatable   :: cell(:,:), err(:,:)
@@ -21,12 +21,13 @@ program bench
 
     names = [character(len=24) :: 'CW', 'ED', 'additive', 'CWR', 'CWS-R', 'TSG(rho)', 'TSG(CW)', 'TSG(CWS)', 'SG start', &
              & 'FastPT default', 'FastPT CW', 'FastPT CWS', 'FastPT TSG(rho)', 'FastPT TSG(CW)', 'FastPT TSG(CWS)', &
-             & 'FastPT ED', 'FastPT SG', '4x4 default', '4x4 TSG(CWS)', 'FastPT warm', '4x4 warm']
+             & 'FastPT ED', 'FastPT SG', '4x4 default', '4x4 TSG(CWS)', 'FastPT warm', '4x4 warm', 'F-Newton default', &
+             & 'F-Newton CW', 'F-Newton CWS', 'F-Newton TSG(CW)', 'F-Newton TSG(CWS)', 'F-Newton warm']
 
     call get_command_argument(1, fin)
     call get_command_argument(2, prefix)
     open (newunit=u, file=trim(fin), status='old', action='read')
-    read (u, *) mat%a, mat%b, mat%r1, mat%r2, mat%omega, mat%rho0, mat%t0, mat%cv_j, mat%cv_a, mat%gamma_a, mat%pi_a
+    read (u, *) mat%a, mat%b, mat%r1, mat%r2, mat%omega, mat%rho0, mat%t0, mat%cv_j, mat%cv_a, mat%gamma_a, mat%pi_a, mat%air
     mat%qv_j = 0._wp; mat%qv_a = 0._wp
     read (u, *) ncell
     allocate (cell(6, ncell), err(ncell, nmeth), steps(ncell, nmeth), good(ncell, nmeth))
@@ -91,6 +92,7 @@ contains
         integer, intent(out)  :: nit
         real(wp)              :: mj, ma, rhoe, aj, aa, c2
         integer, parameter    :: rules(6) = [pt_rule_cw, pt_rule_cws, pt_rule_tsg_rho, pt_rule_tsg_cw, pt_rule_tsg_cws, pt_rule_sg]
+        integer, parameter    :: starts(5) = [pt_rule_default, pt_rule_cw, pt_rule_cws, pt_rule_tsg_cw, pt_rule_tsg_cws]
 
         mj = cell(1, i); ma = cell(2, i); rhoe = cell(3, i)
         nit = 0; pres = 0._wp; temp = 0._wp
@@ -113,6 +115,11 @@ contains
         case (21)
             call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, cell(6, i)*(1._wp + 1.e-6_wp), pt_rule_default, mat, pres, temp, aj, &
                                              & aa, c2, ok, nit)
+        case (22:26)
+            ! Fast PT as written in the paper: Newton on F in the products volume fraction
+            call s_fast_pt(mj, ma, rhoe, 0._wp, starts(k - 21), mat, pres, temp, aj, aa, c2, ok, nit)
+        case (27)
+            call s_fast_pt(mj, ma, rhoe, cell(6, i)*(1._wp + 1.e-6_wp), pt_rule_default, mat, pres, temp, aj, aa, c2, ok, nit)
         end select
         if (.not. ok) pres = -huge(1._wp)
 

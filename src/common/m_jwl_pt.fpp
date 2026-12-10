@@ -4,7 +4,7 @@
 
 #:include 'macros.fpp'
 
-!> @brief Conservative scalar PT equilibrium for one JWL and one ideal or stiffened constituent.
+!> @brief Conservative scalar PT equilibrium for one JWL and one ideal or stiffened constituent, or air in chemical equilibrium.
 module m_jwl_pt
 
     use m_precision_select, only: wp
@@ -14,7 +14,7 @@ module m_jwl_pt
 
     private
     public :: jwl_pt_parameters, s_jwl_pt_equilibrium, s_jwl_pt_equilibrium_matrix, s_pt_cw_guess, s_jwl_wall_density, &
-        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law
+        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law, s_fast_pt
 
     !> Volume-fraction rules (jwl_pt_start): the Fast PT start, or with jwl_pt_rule the closure itself.
     integer, parameter, public :: pt_rule_default = 0, pt_rule_cw = 1, pt_rule_cws = 2, pt_rule_tsg_rho = 3, pt_rule_tsg_cw = 4, &
@@ -22,13 +22,149 @@ module m_jwl_pt
     !> Closed forms with their own (p, T) (s_pt_closed_form): composition weighted, equal density, additive (Dalton).
     integer, parameter, public :: pt_law_cw = 1, pt_law_ed = 2, pt_law_additive = 3
 
-    !> Constituent data in the same energy and temperature convention as m_eos.
+    !> Constituent data in the same energy and temperature convention as m_eos. air = 1 replaces the ideal ambient by the
+    !! equilibrium air below, with pi_a = 0, cv_a = air_cvl and gamma_a = air_ru/(air_ml air_cvl), its values under 300 K.
     type jwl_pt_parameters
         real(wp) :: a, b, r1, r2, omega, rho0, t0
         real(wp) :: cv_j, cv_a, gamma_a, pi_a, qv_j, qv_a
+        integer  :: air = 0
     end type jwl_pt_parameters
 
+    !> Air in chemical equilibrium along the 300 bar isobar (Cantera 3.2.0, NASA-9 data): energy u_a = a T^2 + b T + c from u_a(0) =
+    !! 0 and molar mass M = a T^2 + b T + c on equal pieces from air_tlo to 20 000 K (the last piece extends above), c_v = air_cvl
+    !! and M = air_ml below air_tlo, p_a = rho_a air_ru T/M. M does not rise with T.
+    ! equilibrium air table (benchmarks/jwl_pt_kernel/air/air_table.py)
+    integer, parameter          :: air_pieces = 20
+    real(wp), parameter, public :: air_tlo = 300.0_wp, air_dt = 985.0_wp, air_ru = 8314.46_wp
+    real(wp), parameter, public :: air_cvl = 713.0736008106242_wp, air_ml = 28.850932593465078_wp
+    ! 300 to 1285 K
+    ! 1285 to 2270 K
+    ! 2270 to 3255 K
+    ! 3255 to 4240 K
+    ! 4240 to 5225 K
+    ! 5225 to 6210 K
+    ! 6210 to 7195 K
+    ! 7195 to 8180 K
+    ! 8180 to 9165 K
+    ! 9165 to 10150 K
+    ! 10150 to 11135 K
+    ! 11135 to 12120 K
+    ! 12120 to 13105 K
+    ! 13105 to 14090 K
+    ! 14090 to 15075 K
+    ! 15075 to 16060 K
+    ! 16060 to 17045 K
+    ! 17045 to 18030 K
+    ! 18030 to 19015 K
+    real(wp), parameter :: air_u(3, air_pieces) = reshape([0.10309023291767475_wp, 651.2194610600193_wp, 9278.120962590736_wp, &
+         & 0.0851546859022506_wp, 697.3138168896594_wp, -20337.502657953068_wp, 0.11321831454461062_wp, 569.9049428533449_wp, &
+         & 124271.56937326386_wp, 0.2568059836064744_wp, -364.85078273938825_wp, 1645586.5127754372_wp, 0.15371230411767278_wp, &
+         & 509.38361932564953_wp, -207790.41960244323_wp, -0.03411068378050927_wp, 2472.133842861652_wp, -5335475.37859025_wp, &
+         & 0.2809912864263579_wp, -1441.4326271076384_wp, 6816148.510664397_wp, 0.7281916121643497_wp, -7876.64531447734_wp, &
+         & 29966826.1534769_wp, 1.0159759968491133_wp, -12584.797847920076_wp, 49223170.01525768_wp, 0.7220004730581122_wp, &
+         & -7196.226496831022_wp, 24530041.798892103_wp, -0.28356014871847474_wp, 13216.654125233692_wp, -79065327.35808632_wp, &
+         & -0.8750905147692092_wp, 26390.035377183547_wp, -152408127.47831714_wp, -0.6183499675432674_wp, 20166.64451242672_wp, &
+         & -114694378.83789077_wp, -0.220937188329733_wp, 9750.455569239983_wp, -46442300.787659675_wp, 0.042610255676447134_wp, &
+         & 2323.688597145827_wp, 5879272.5307436595_wp, 0.1966440695781353_wp, -2320.4308919900714_wp, 40884323.180105485_wp, &
+         & 0.29036709412839096_wp, -5330.814440544284_wp, 65057703.074995816_wp, 0.3496934674716673_wp, -7353.250507816574_wp, &
+         & 82293914.45832391_wp, 0.38440991957439313_wp, -8605.125770640869_wp, 93579569.95268492_wp, 0.39532248303614026_wp, &
+         & -9020.13055909111_wp, 97525227.97887558_wp], [3, air_pieces])  ! 19015 to 20000 K
+    ! 300 to 1285 K
+    ! 1285 to 2270 K
+    ! 2270 to 3255 K
+    ! 3255 to 4240 K
+    ! 4240 to 5225 K
+    ! 5225 to 6210 K
+    ! 6210 to 7195 K
+    ! 7195 to 8180 K
+    ! 8180 to 9165 K
+    ! 9165 to 10150 K
+    ! 10150 to 11135 K
+    ! 11135 to 12120 K
+    ! 12120 to 13105 K
+    ! 13105 to 14090 K
+    ! 14090 to 15075 K
+    ! 15075 to 16060 K
+    ! 16060 to 17045 K
+    ! 17045 to 18030 K
+    ! 18030 to 19015 K
+    real(wp), parameter :: air_m(3, air_pieces) = reshape([0.0_wp, 0.0_wp, 28.850932593465078_wp, 0.0_wp, 0.0_wp, &
+         & 28.850932593465078_wp, -9.103279837819574e-08_wp, 0.00041328890463700863_wp, 28.381849686702072_wp, &
+         & -4.580127051049429e-07_wp, 0.0028023280974281326_wp, 24.493688400434518_wp, -2.607826356218575e-07_wp, &
+         & 0.0011298171082115686_wp, 28.039411697573637_wp, 1.9489657409136681e-07_wp, -0.003632030633291626_wp, &
+         & 40.47973892225073_wp, -1.2515058881012073e-08_wp, -0.00105597815177468_wp, 32.48109596714061_wp, &
+         & -2.6440778676803546e-07_wp, 0.0025687582025195866_wp, 19.44110693256699_wp, -2.5907612099354505e-07_wp, &
+         & 0.0024815321504489236_wp, 19.797861485535996_wp, 3.280157454111151e-08_wp, -0.002868586008701331_wp, &
+         & 44.314777949842046_wp, 3.329557614454314e-07_wp, -0.008961716002859025_wp, 75.23741267019234_wp, &
+         & 3.3822071242416383e-07_wp, -0.009078966461155396_wp, 75.8902045967574_wp, 1.8991873314738017e-07_wp, &
+         & -0.00548412648348616_wp, 54.10547433208181_wp, 7.800207928805278e-08_wp, -0.0025507909858331896_wp, &
+         & 34.88479348371073_wp, 1.9298240902260652e-08_wp, -0.0008965168201215672_wp, 23.230431986272347_wp, &
+         & -8.144678963899953e-09_wp, -6.9112786156825e-05_wp, 16.9938740802631_wp, -2.012272510415292e-08_wp, &
+         & 0.0003156220558681003_wp, 13.90445329880295_wp, -2.3682029065383985e-08_wp, 0.00043695872790646724_wp, &
+         & 12.87036151135597_wp, -2.1968921505100587e-08_wp, 0.000375184069282648_wp, 13.427260058849702_wp, &
+         & -1.7076329151170055e-08_wp, 0.0001891187820626699_wp, 15.196275777093643_wp], [3, air_pieces])  ! 19015 to 20000 K
+    ! end of equilibrium air table
+
 contains
+
+    !> Equilibrium-air energy u_a, heat capacity c_v, gas constant R = air_ru/M and dR/dT at T.
+    subroutine s_pt_air(temp, ua, cva, rg, drg)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)  :: temp
+        real(wp), intent(out) :: ua, cva, rg, drg
+        real(wp)              :: mm
+        integer               :: k
+
+        if (temp <= air_tlo) then
+            ua = air_cvl*temp; cva = air_cvl; rg = air_ru/air_ml; drg = 0._wp
+            return
+        end if
+        k = min(int((temp - air_tlo)/air_dt) + 1, air_pieces)
+        ua = (air_u(1, k)*temp + air_u(2, k))*temp + air_u(3, k)
+        cva = 2._wp*air_u(1, k)*temp + air_u(2, k)
+        mm = (air_m(1, k)*temp + air_m(2, k))*temp + air_m(3, k)
+        rg = air_ru/mm
+        drg = -rg*(2._wp*air_m(1, k)*temp + air_m(2, k))/mm
+
+    end subroutine s_pt_air
+
+    !> Root T of kp T + ka u_a(T) = en: one quadratic in the piece that brackets en, unique since u_a increases.
+    function f_pt_air_temperature(kp, ka, en) result(temp)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in) :: kp, ka, en
+        real(wp)             :: temp, hi, qa, qb, qc, disc
+        integer              :: k
+
+        if (ka <= 0._wp) then
+            temp = en/kp
+            return
+        end if
+        if (en <= (kp + ka*air_cvl)*air_tlo) then
+            temp = en/(kp + ka*air_cvl)
+            return
+        end if
+        do k = 1, air_pieces
+            hi = air_tlo + air_dt*real(k, wp)
+            if (k == air_pieces) exit
+            if (kp*hi + ka*((air_u(1, k)*hi + air_u(2, k))*hi + air_u(3, k)) >= en) exit
+        end do
+        qa = ka*air_u(1, k); qb = kp + ka*air_u(2, k); qc = ka*air_u(3, k) - en
+        if (abs(qa)*hi < 1.e-14_wp*abs(qb)) then
+            temp = -qc/qb
+        else
+            disc = sqrt(max(qb*qb - 4._wp*qa*qc, 0._wp))
+            if (qb > 0._wp) then
+                temp = -2._wp*qc/(qb + disc)
+            else
+                temp = (-qb + disc)/(2._wp*qa)
+            end if
+        end if
+
+    end function f_pt_air_temperature
 
     !> Caloric reference e_c and p_c = rho^2 de_c/drho. JWL's nonzero reference temperature is retained.
     subroutine s_pt_curve(rho, mat, ec, pc, dpc)
@@ -60,7 +196,7 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: alpha
         logical, intent(out)                :: ok
-        real(wp)                            :: rho, e, weight, ec, pc, dpc, omega, pihat, pres, temp, rhoa
+        real(wp)                            :: rho, e, weight, ec, pc, dpc, omega, pihat, pres, temp, rhoa, ua, cva, rg, drg
 
         alpha = 0._wp; ok = .false.
         rho = mj + ma
@@ -71,11 +207,20 @@ contains
         omega = mat%gamma_a + weight*(mat%omega - mat%gamma_a)
         pihat = (1._wp - weight)*mat%pi_a
         call s_pt_curve(rho, mat, ec, pc, dpc)
-        pres = weight*(pc - omega*rho*ec) + omega*rho*e - (omega + 1._wp)*pihat
-        temp = (rho*(e - weight*ec) - pihat)/(mj*mat%cv_j + ma*mat%cv_a)
-        if (.not. (ieee_is_finite(pres) .and. ieee_is_finite(temp))) return
-        if (.not. (temp > 0._wp .and. pres + mat%pi_a > 0._wp)) return
-        rhoa = (pres + mat%pi_a)/(mat%gamma_a*mat%cv_a*temp)
+        if (mat%air /= 0) then
+            temp = f_pt_air_temperature(mj*mat%cv_j, ma, rho*(e - weight*ec))
+            if (.not. (ieee_is_finite(temp) .and. temp > 0._wp)) return
+            call s_pt_air(temp, ua, cva, rg, drg)
+            pres = weight*pc + temp*(mj*mat%omega*mat%cv_j + ma*rg)
+            if (.not. (ieee_is_finite(pres) .and. pres > 0._wp)) return
+            rhoa = pres/(rg*temp)
+        else
+            pres = weight*(pc - omega*rho*ec) + omega*rho*e - (omega + 1._wp)*pihat
+            temp = (rho*(e - weight*ec) - pihat)/(mj*mat%cv_j + ma*mat%cv_a)
+            if (.not. (ieee_is_finite(pres) .and. ieee_is_finite(temp))) return
+            if (.not. (temp > 0._wp .and. pres + mat%pi_a > 0._wp)) return
+            rhoa = (pres + mat%pi_a)/(mat%gamma_a*mat%cv_a*temp)
+        end if
         if (.not. (ieee_is_finite(rhoa) .and. rhoa > 0._wp)) return
         alpha = 1._wp - ma/rhoa
         ok = ieee_is_finite(alpha) .and. alpha > epsilon(1._wp) .and. alpha < 1._wp - epsilon(1._wp)
@@ -143,12 +288,18 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: pres, temp
         logical, intent(out)                :: ok
-        real(wp)                            :: cm, ob, ecv, pcw, spi, dpi, re
+        real(wp)                            :: cm, ob, ecv, pcw, spi, dpi, re, ua, cva, rg, drg
 
         call s_pt_law(law, mj, ma, mat, cm, ob, ecv, pcw, spi, dpi)
         re = rhoe - mj*mat%qv_j - ma*mat%qv_a
-        pres = ob*(re - ecv) + pcw - (1._wp + ob)*spi
-        temp = (re - ecv - spi)/cm
+        if (mat%air /= 0) then
+            temp = f_pt_air_temperature(mj*mat%cv_j, ma, re - ecv)
+            call s_pt_air(temp, ua, cva, rg, drg)
+            pres = pcw + temp*(mj*mat%omega*mat%cv_j + ma*rg)
+        else
+            pres = ob*(re - ecv) + pcw - (1._wp + ob)*spi
+            temp = (re - ecv - spi)/cm
+        end if
         ok = ieee_is_finite(pres) .and. ieee_is_finite(temp) .and. temp > 0._wp .and. pres > 0._wp
 
     end subroutine s_pt_closed_form
@@ -162,12 +313,18 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: pres, temp
         logical, intent(out)                :: ok
-        real(wp)                            :: cm, am, bm, re, ec, pc, dpc
+        real(wp)                            :: cm, am, bm, re, ec, pc, dpc, ua, cva, rg, drg
 
         call s_pt_coefficients(mj, ma, rhoe, mat, cm, am, bm, re)
         call s_pt_curve(mj/aj, mat, ec, pc, dpc)
-        temp = (re - mj*ec - mat%pi_a*aa)/cm
-        pres = aj*pc + (am + bm)*temp - mat%pi_a*aa
+        if (mat%air /= 0) then
+            temp = f_pt_air_temperature(mj*mat%cv_j, ma, re - mj*ec)
+            call s_pt_air(temp, ua, cva, rg, drg)
+            pres = aj*pc + (am + ma*rg)*temp
+        else
+            temp = (re - mj*ec - mat%pi_a*aa)/cm
+            pres = aj*pc + (am + bm)*temp - mat%pi_a*aa
+        end if
         ok = ieee_is_finite(pres) .and. ieee_is_finite(temp) .and. temp > 0._wp .and. pres > 0._wp
 
     end subroutine s_pt_assigned_state
@@ -201,23 +358,29 @@ contains
 
     end subroutine s_pt_cws_fraction
 
-    !> Tangent stiffened gas: the products cold energy replaced by its tangent at density rhohat. The larger root of A2 aj^2 + B1 aj
-    !! + C0 = 0 is the only one in (0, 1) with positive model temperature; aa comes from the same quadratic in 1 - aj.
-    subroutine s_pt_tsg_fraction(rhohat, mj, ma, rhoe, mat, aj, aa, ok)
+    !> Tangent stiffened gas: the products cold energy replaced by its tangent at density rhohat (and equilibrium air by its tangent
+    !! at temperature thot). The larger root of A2 aj^2 + B1 aj + C0 = 0 is the only one in (0, 1) with positive model temperature;
+    !! aa comes from the same quadratic in 1 - aj.
+    subroutine s_pt_tsg_fraction(rhohat, thot, mj, ma, rhoe, mat, aj, aa, ok)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
-        real(wp), intent(in)                :: rhohat, mj, ma, rhoe
+        real(wp), intent(in)                :: rhohat, thot, mj, ma, rhoe
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: aj, aa
         logical, intent(out)                :: ok
-        real(wp)                            :: cm, am, bm, re, ec, pc, dpc, qq, kk, a2, b1, c0, sq, b1s, c0s
+        real(wp)                            :: cm, am, bm, re, ec, pc, dpc, qq, kk, a2, b1, c0, sq, b1s, c0s, ua, cva, rg, drg
 
         aj = 0._wp; aa = 0._wp; ok = .false.
         call s_pt_coefficients(mj, ma, rhoe, mat, cm, am, bm, re)
         call s_pt_curve(rhohat, mat, ec, pc, dpc)
         qq = pc + mat%pi_a
         kk = re - mj*(ec + pc/rhohat) - mat%pi_a
+        if (mat%air /= 0) then
+            call s_pt_air(thot, ua, cva, rg, drg)
+            cm = mj*mat%cv_j + ma*cva; bm = ma*rg
+            kk = kk - ma*(ua - cva*thot)
+        end if
         if (.not. (kk + qq > 0._wp .and. qq > 0._wp .and. ieee_is_finite(kk))) return
         a2 = qq*(am + bm + cm); b1 = (am + bm)*kk - qq*(am + cm); c0 = -am*kk
         sq = sqrt(b1*b1 - 4._wp*a2*c0)
@@ -246,10 +409,15 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: aj, aa
         logical, intent(out)                :: ok
-        real(wp)                            :: cm, am, bm, re, qa, qb, qc, bb, cc, sq
+        real(wp)                            :: cm, am, bm, re, qa, qb, qc, bb, cc, sq, ec, pc, dpc, ua, cva, rg, drg
 
         call s_pt_coefficients(mj, ma, rhoe, mat, cm, am, bm, re)
-        if (mat%pi_a == 0._wp) then
+        if (mat%air /= 0) then
+            ! b at T(1), the temperature with the products filling the cell
+            call s_pt_curve(mj, mat, ec, pc, dpc)
+            call s_pt_air(max(f_pt_air_temperature(mj*mat%cv_j, ma, re - mj*ec), 0._wp), ua, cva, rg, drg)
+            aj = am/(am + ma*rg); aa = ma*rg/(am + ma*rg)
+        else if (mat%pi_a == 0._wp) then
             aj = am/(am + bm); aa = bm/(am + bm)
         else
             qa = mat%pi_a*(cm + am + bm); qb = mat%pi_a*(cm + bm) + (am + bm)*re; qc = bm*re
@@ -279,11 +447,16 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: aj, aa
         logical, intent(out)                :: ok
-        real(wp)                            :: rhohat
+        real(wp)                            :: rhohat, thot, re, ec, pc, dpc
+        integer                             :: r
 
         aj = 0._wp; aa = 0._wp; ok = .false.
         if (.not. (mj > 0._wp .and. ma > 0._wp)) return
-        select case (rule)
+        ! Without stiffness CWS is CW.
+        r = rule
+        if (mat%air /= 0 .and. rule == pt_rule_cws) r = pt_rule_cw
+        if (mat%air /= 0 .and. rule == pt_rule_tsg_cws) r = pt_rule_tsg_cw
+        select case (r)
         case (pt_rule_cw)
             call s_pt_cw_guess(mj, ma, rhoe, mat, aj, ok)
             aa = 1._wp - aj
@@ -291,10 +464,24 @@ contains
             call s_pt_cws_fraction(mj, ma, rhoe, mat, aj, aa, ok)
         case (pt_rule_tsg_rho, pt_rule_tsg_cw, pt_rule_tsg_cws)
             rhohat = mj + ma
-            if (rule == pt_rule_tsg_cw) call s_pt_cw_guess(mj, ma, rhoe, mat, aj, ok)
-            if (rule == pt_rule_tsg_cws) call s_pt_cws_fraction(mj, ma, rhoe, mat, aj, aa, ok)
+            if (r == pt_rule_tsg_cw) call s_pt_cw_guess(mj, ma, rhoe, mat, aj, ok)
+            if (r == pt_rule_tsg_cws) call s_pt_cws_fraction(mj, ma, rhoe, mat, aj, aa, ok)
             if (ok) rhohat = mj/aj
-            call s_pt_tsg_fraction(rhohat, mj, ma, rhoe, mat, aj, aa, ok)
+            thot = 0._wp
+            if (mat%air /= 0) then
+                ! The air tangent is taken at T_CW for TSG(CW) and at T(1) otherwise.
+                re = rhoe - mj*mat%qv_j - ma*mat%qv_a
+                if (ok) then
+                    call s_pt_curve(mj + ma, mat, ec, pc, dpc)
+                    thot = f_pt_air_temperature(mj*mat%cv_j, ma, re - mj*mat%cv_j/(mj*mat%cv_j + ma*mat%cv_a)*(mj + ma)*ec)
+                else
+                    call s_pt_curve(mj, mat, ec, pc, dpc)
+                    thot = f_pt_air_temperature(mj*mat%cv_j, ma, re - mj*ec)
+                end if
+                ok = .false.
+                if (.not. (ieee_is_finite(thot) .and. thot > 0._wp)) return
+            end if
+            call s_pt_tsg_fraction(rhohat, thot, mj, ma, rhoe, mat, aj, aa, ok)
         case (pt_rule_ed)
             aj = mj/(mj + ma); aa = ma/(mj + ma); ok = .true.
         case (pt_rule_sg)
@@ -365,7 +552,7 @@ contains
         real(wp), intent(in)                :: x, mj, ma, rhoe
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: aj, aa, temp, pj, pa, residual, derivative
-        real(wp)                            :: z, rj, ra, ec, pc, dpc, cvsum, dtemp
+        real(wp)                            :: z, rj, ra, ec, pc, dpc, cvsum, dtemp, ua, cva, rg, drg
 
         z = exp(-abs(x))
         if (x >= 0._wp) then
@@ -375,6 +562,18 @@ contains
         end if
         rj = mj/aj; ra = ma/aa
         call s_pt_curve(rj, mat, ec, pc, dpc)
+        if (mat%air /= 0) then
+            temp = f_pt_air_temperature(mj*mat%cv_j, ma, rhoe - mj*(ec + mat%qv_j) - ma*mat%qv_a)
+            call s_pt_air(temp, ua, cva, rg, drg)
+            cvsum = mj*mat%cv_j + ma*cva
+            dtemp = pc*aj*aa/cvsum
+            pj = pc + mat%omega*rj*mat%cv_j*temp
+            pa = ra*rg*temp
+            residual = pj - pa
+            derivative = -(dpc + mat%omega*mat%cv_j*temp)*rj*aa + mat%omega*rj*mat%cv_j*dtemp - ra*(aj*rg*temp + (rg + drg*temp) &
+                           & *dtemp)
+            return
+        end if
         cvsum = mj*mat%cv_j + ma*mat%cv_a
         temp = (rhoe - mj*(ec + mat%qv_j) - ma*mat%qv_a - mat%pi_a*aa)/cvsum
         dtemp = (pc + mat%pi_a)*aj*aa/cvsum
@@ -396,6 +595,7 @@ contains
         real(wp), intent(out)               :: c2
         logical, intent(out)                :: ok
         real(wp)                            :: rj, ra, rho, yj, ya, ec, pc, dpc, jp, jt, ap, at, vp, vt, ep, et, dvs
+        real(wp)                            :: ua, cva, rg, drg
 
         rho = mj + ma; rj = mj/aj; ra = ma/aa
         yj = mj/rho; ya = ma/rho
@@ -405,11 +605,17 @@ contains
         c2 = 0._wp
         if (.not. ok) return
         jp = 1._wp/dpc; jt = -mat%omega*rj*mat%cv_j/dpc
-        ap = 1._wp/(mat%gamma_a*mat%cv_a*temp); at = -ra/temp
+        if (mat%air /= 0) then
+            call s_pt_air(temp, ua, cva, rg, drg)
+            ap = 1._wp/(rg*temp); at = -ra*(rg + drg*temp)/(rg*temp)
+        else
+            cva = mat%cv_a
+            ap = 1._wp/(mat%gamma_a*mat%cv_a*temp); at = -ra/temp
+        end if
         vp = -yj*jp/rj**2 - ya*ap/ra**2
         vt = -yj*jt/rj**2 - ya*at/ra**2
         ep = yj*pc*jp/rj**2 - ya*mat%pi_a*ap/ra**2
-        et = yj*mat%cv_j + ya*mat%cv_a + yj*pc*jt/rj**2 - ya*mat%pi_a*at/ra**2
+        et = yj*mat%cv_j + ya*cva + yj*pc*jt/rj**2 - ya*mat%pi_a*at/ra**2
         ok = et + pres*vt > 0._wp
         if (.not. ok) return
         dvs = vp - vt*(ep + pres*vp)/(et + pres*vt)
@@ -483,16 +689,23 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok, done
-        real(wp)                            :: ec, pc, dpc, tref, pref, dpref
+        real(wp)                            :: ec, pc, dpc, tref, pref, dpref, ua, cva, rg, drg
 
         pres = 0._wp; temp = 0._wp; aj = 0._wp; aa = 0._wp; c2 = 0._wp; ok = .false.; done = .true.
         if (.not. (mj >= 0._wp .and. ma >= 0._wp .and. mj + ma > 0._wp .and. ieee_is_finite(rhoe))) return
         if (.not. (mat%cv_j > 0._wp .and. mat%cv_a > 0._wp .and. mat%gamma_a > 0._wp)) return
         if (mj == 0._wp) then
             aa = 1._wp
-            temp = (rhoe - ma*mat%qv_a - mat%pi_a)/(ma*mat%cv_a)
-            pres = mat%gamma_a*ma*mat%cv_a*temp - mat%pi_a
-            c2 = (1._wp + mat%gamma_a)*(pres + mat%pi_a)/ma
+            if (mat%air /= 0) then
+                temp = f_pt_air_temperature(0._wp, ma, rhoe - ma*mat%qv_a)
+                call s_pt_air(temp, ua, cva, rg, drg)
+                pres = ma*rg*temp
+                c2 = rg*temp*(1._wp + (rg + drg*temp)/cva)
+            else
+                temp = (rhoe - ma*mat%qv_a - mat%pi_a)/(ma*mat%cv_a)
+                pres = mat%gamma_a*ma*mat%cv_a*temp - mat%pi_a
+                c2 = (1._wp + mat%gamma_a)*(pres + mat%pi_a)/ma
+            end if
         else if (ma == 0._wp) then
             aj = 1._wp
             call s_pt_curve(mj, mat, ec, pc, dpc)
@@ -687,6 +900,206 @@ contains
 
     end subroutine s_jwl_pt_equilibrium
 
+    !> F = alpha_a (p_j - p_a)/T at the split (aj, aa) with T from the energy, its derivative in aj, T' = dT/daj and the ambient
+    !! thermal-pressure coefficient bm. F decreases in aj and is convex for a stiffened ambient, and its zero is the PT state.
+    subroutine s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: aj, aa, mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: temp, tp, f, df, bm
+        real(wp)                            :: cm, am, re, rj, ec, pc, dpc, pp, g, gp, dbm, ua, cva, rg, drg
+
+        am = mj*mat%omega*mat%cv_j
+        re = rhoe - mj*mat%qv_j - ma*mat%qv_a
+        rj = mj/aj
+        call s_pt_curve(rj, mat, ec, pc, dpc)
+        pp = pc + mat%pi_a
+        if (mat%air /= 0) then
+            temp = f_pt_air_temperature(mj*mat%cv_j, ma, re - mj*ec)
+            call s_pt_air(temp, ua, cva, rg, drg)
+            cm = mj*mat%cv_j + ma*cva; bm = ma*rg; dbm = ma*drg
+        else
+            cm = mj*mat%cv_j + ma*mat%cv_a; bm = ma*mat%gamma_a*mat%cv_a; dbm = 0._wp
+            temp = (re - mj*ec - mat%pi_a*aa)/cm
+        end if
+        tp = pp/cm
+        g = pp/temp + am/aj
+        gp = -dpc*rj/(aj*temp) - pp*tp/(temp*temp) - am/(aj*aj)
+        f = aa*g - bm
+        df = -g + aa*gp - dbm*tp
+
+    end subroutine s_pt_residual
+
+    !> Start of Fast PT with T above its rounding level tau and F >= 0: the root without the cold curve if it qualifies, else a
+    !! search on the bracket [sU, sL] of the ambient volume fraction, where L points have T <= tau and U points have T > tau and F <
+    !! 0. Each step tries the Newton point from U or the zero of the chord of the concave T, and a bisection follows any step that
+    !! did not halve the bracket. ns counts the steps; ok is false when no such point is resolvable.
+    subroutine s_fast_pt_start(mj, ma, rhoe, mat, aj, aa, ns, ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: aj, aa
+        integer, intent(out)                :: ns
+        logical, intent(out)                :: ok
+        real(wp)                            :: re, ecmax, ec, pc, dpc, tau, sl, su, tl, tu, fu, dfu, x, w, wb, temp, tp, f, df, bm
+        logical                             :: inside, accel, have_tl
+        integer                             :: k
+
+        ns = 0
+        re = rhoe - mj*mat%qv_j - ma*mat%qv_a
+        ecmax = (mat%a/mat%r1 + mat%b/mat%r2)/mat%rho0
+        call s_pt_sg_fraction(mj, ma, rhoe, mat, aj, aa, inside)
+        sl = 1._wp; have_tl = .false.; tl = 0._wp
+        if (inside) then
+            sl = aa
+            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, tl, tp, f, df, bm)
+            have_tl = .true.
+        end if
+        if (mat%air /= 0) then
+            tau = 8._wp*epsilon(1._wp)*(abs(re) + mj*ecmax)/(mj*mat%cv_j + ma*mat%cv_a)
+        else
+            ec = ecmax
+            if (inside) call s_pt_curve(mj/aj, mat, ec, pc, dpc)
+            tau = 8._wp*epsilon(1._wp)*(abs(re) + mj*ec + mat%pi_a*sl)/(mj*mat%cv_j + ma*mat%cv_a)
+        end if
+        ok = inside .and. tl > tau
+        if (ok) return
+        su = 0._wp
+        call s_pt_residual(1._wp, 0._wp, mj, ma, rhoe, mat, tu, tp, fu, dfu, bm)
+        if (.not. tu > tau) return
+        x = su + fu/dfu
+        accel = .true.; wb = sl - su
+        do k = 1, 400
+            if (.not. (x > su .and. x < sl)) then
+                x = 0.5_wp*(su + sl); accel = .false.
+            end if
+            call s_pt_residual(1._wp - x, x, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+            if (.not. temp > tau) then
+                sl = x; tl = temp; have_tl = .true.
+            else
+                if (f >= 0._wp) then
+                    aj = 1._wp - x; aa = x; ns = k; ok = .true.
+                    return
+                end if
+                su = x; tu = temp; fu = f; dfu = df
+            end if
+            w = sl - su
+            if (w <= 4._wp*epsilon(1._wp)*sl) return
+            if (accel .and. w > 0.5_wp*wb) then
+                x = 0.5_wp*(su + sl); accel = .false.; wb = w
+                cycle
+            end if
+            wb = w; accel = .true.
+            x = su + fu/dfu
+            if (.not. (x > su .and. x < sl)) then
+                x = 0.5_wp*(su + sl)
+                if (have_tl) x = su + (sl - su)*(tu - tau)/(tu - tl)
+            end if
+        end do
+
+    end subroutine s_fast_pt_start
+
+    !> Fast PT as analysed in the paper: Newton on F in the products volume fraction. The carried split alpha_guess, else the split
+    !! of the rule start (pt_rule_*, the default being CW for an ideal ambient and TSG(CWS) for a stiffened one), is taken if F >= 0
+    !! there, at once or after one Newton step; otherwise s_fast_pt_start supplies the start. From F >= 0 the iterates rise to the
+    !! root, so the loop ends at |F|/bm <= tol or at the rounding floor, where the best iterate is returned. A step on T F replaces
+    !! the Newton step where T still changes fast. nit counts Newton steps and start-phase steps.
+    subroutine s_fast_pt(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: mj, ma, rhoe, alpha_guess
+        integer, intent(in)                 :: start
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: pres, temp, aj, aa, c2
+        logical, intent(out)                :: ok
+        integer, intent(out)                :: nit
+        real(wp)                            :: tol, tp, f, df, bm, d, q, th, phi, phi_prev, phi_best, aj_best, aa_best
+        real(wp)                            :: aj2, aa2, t2, tp2, f2, df2, bm2
+        logical                             :: done, have, trial
+        integer                             :: rule, n, ns
+
+        nit = 0
+        call s_pt_single_phase(mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, done)
+        if (done) return
+        ok = .false.
+        tol = max(1.e-12_wp, 64._wp*epsilon(1._wp))
+        ! An equilibrium with T > 0 exists exactly when the products filling the cell alone leave T > 0.
+        call s_pt_residual(1._wp, 0._wp, mj, ma, rhoe, mat, t2, tp, f, df, bm)
+        if (.not. t2 > 0._wp) return
+        if (alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
+            aj = alpha_guess; aa = 1._wp - alpha_guess; have = .true.
+        else
+            rule = f_pt_start(start, mat)
+            if (rule == pt_rule_default) rule = pt_rule_cw
+            call s_pt_rule_fraction(rule, mj, ma, rhoe, mat, aj, aa, have)
+        end if
+        n = 0; ns = 0; trial = .false.
+        if (have) then
+            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+            if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. ieee_is_finite(df)) then
+                if (f >= -tol*bm) then
+                    trial = .true.
+                else if (df < 0._wp) then
+                    d = -f/df; aj2 = aj + d; aa2 = aa - d
+                    if (aj2 > 0._wp .and. aj2 < 1._wp .and. aa2 > 0._wp .and. aa2 < 1._wp) then
+                        call s_pt_residual(aj2, aa2, mj, ma, rhoe, mat, t2, tp2, f2, df2, bm2)
+                        if (t2 > 0._wp .and. ieee_is_finite(t2) .and. ieee_is_finite(f2) .and. ieee_is_finite(df2)) then
+                            if (f2 >= -tol*bm2) then
+                                aj = aj2; aa = aa2; temp = t2; tp = tp2; f = f2; df = df2; bm = bm2
+                                n = 1; trial = .true.
+                            end if
+                        end if
+                    end if
+                end if
+            end if
+        end if
+        if (.not. trial) then
+            call s_fast_pt_start(mj, ma, rhoe, mat, aj, aa, ns, have)
+            nit = ns
+            if (.not. have) return
+            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+        end if
+        phi_prev = huge(1._wp); phi_best = huge(1._wp); aj_best = aj; aa_best = aa
+        do
+            phi = f/bm
+            if (abs(phi) < abs(phi_best)) then
+                phi_best = phi; aj_best = aj; aa_best = aa
+            end if
+            if (abs(phi) <= tol) exit
+            d = -f/df
+            if ((n > 0 .and. abs(phi) >= abs(phi_prev)) .or. n >= 200 .or. abs(d) <= 2._wp*epsilon(1._wp)*min(aj, aa)) then
+                aj = aj_best; aa = aa_best
+                exit
+            end if
+            n = n + 1; phi_prev = phi
+            th = d*tp/temp
+            if (f > 0._wp .and. th > 0.5_wp .and. th < 1._wp) then
+                q = d/(1._wp - th)
+                if (q < aa) then
+                    call s_pt_residual(aj + q, aa - q, mj, ma, rhoe, mat, t2, tp2, f2, df2, bm2)
+                    if (t2 > 0._wp .and. f2 >= 0._wp) then
+                        aj = aj + q; aa = aa - q; temp = t2; tp = tp2; f = f2; df = df2; bm = bm2
+                        cycle
+                    end if
+                    if (t2 > 0._wp) d = max(d, q - f2/df2)
+                end if
+            end if
+            aj = aj + d; aa = aa - d
+            if (.not. (aj > 0._wp .and. aj < 1._wp .and. aa > 0._wp .and. aa < 1._wp)) return
+            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+            if (.not. (ieee_is_finite(f) .and. ieee_is_finite(df))) return
+        end do
+        nit = n + ns
+        call s_pt_assigned_state(mj, ma, rhoe, mat, aj, aa, pres, temp, ok)
+        if (ok) call s_pt_sound(mj, ma, aj, aa, pres, temp, mat, c2, ok)
+
+    end subroutine s_fast_pt
+
     !> Full PT equilibrium in (rho_j, rho_a, T, p) by a scaled 4x4 Newton system: from the given volume fraction, then, if that
     !! fails or none is usable, from the CW predictor (else alpha_j = Y_j).
     subroutine s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit)
@@ -707,6 +1120,11 @@ contains
         rule = f_pt_start(start, mat)
         call s_pt_single_phase(mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, done)
         if (done) return
+        ! The 4x4 system is written for constant heat capacities.
+        if (mat%air /= 0) then
+            ok = .false.
+            return
+        end if
         if (alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
             call s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok, nit)
             if (ok) return

@@ -13,7 +13,7 @@ from t35_tsg import tsg
 
 for amb in ("air", "water"):
     head = open(f"cells_{amb}.txt").readline().split()
-    A, B, R1, R2, om, r0, _, cvp, cva, G, pi = map(float, head)
+    A, B, R1, R2, om, r0, _, cvp, cva, G, pi = map(float, head[:11])
     m = ptcw.Mat(A, B, R1, R2, om, r0, cvp, 0.0, G, pi, cva)
     cells = np.loadtxt(f"cells_{amb}.txt", skiprows=2)
     fortran_out = np.loadtxt(f"dump_{amb}.txt")

@@ -13,12 +13,18 @@ cd build
 $FC $FFLAGS -cpp -c ../$SRC/m_precision_select.f90 m_jwl_pt.f90
 $FC $FFLAGS m_precision_select.o m_jwl_pt.o ../bench.f90 -o bench
 $FC $FFLAGS m_precision_select.o m_jwl_pt.o ../dump.f90 -o dump
+$FC $FFLAGS m_precision_select.o m_jwl_pt.o ../dump_fastpt.f90 -o dump_fastpt
 cd ..
 python3 make_cells.py "${1:-20000}"
-for amb in air water; do
+for amb in air water eqair; do
     ./build/bench cells_$amb.txt results_$amb
     ./build/dump cells_$amb.txt > dump_$amb.txt
 done
 python3 summarize.py
 # PAPER_CHECKS=<folder with ptcw.py and t35_tsg.py> compares the rules with the paper's Python
-if [ -n "${PAPER_CHECKS:-}" ]; then python3 crosscheck.py "$PAPER_CHECKS" | tee crosscheck.txt; fi
+if [ -n "${PAPER_CHECKS:-}" ]; then
+    python3 crosscheck.py "$PAPER_CHECKS" | tee crosscheck.txt
+    python3 crosscheck_eqair.py "$PAPER_CHECKS" | tee -a crosscheck.txt
+    for amb in air water; do ./build/dump_fastpt cells_$amb.txt > fastpt_$amb.txt; done
+    python3 crosscheck_fastpt.py "$PAPER_CHECKS" | tee -a crosscheck.txt
+fi

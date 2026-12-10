@@ -11,7 +11,7 @@ program dump
     character(len=256) :: fin
     call get_command_argument(1, fin)
     open (newunit=u, file=trim(fin), status='old', action='read')
-    read (u, *) mat%a, mat%b, mat%r1, mat%r2, mat%omega, mat%rho0, mat%t0, mat%cv_j, mat%cv_a, mat%gamma_a, mat%pi_a
+    read (u, *) mat%a, mat%b, mat%r1, mat%r2, mat%omega, mat%rho0, mat%t0, mat%cv_j, mat%cv_a, mat%gamma_a, mat%pi_a, mat%air
     mat%qv_j = 0._wp; mat%qv_a = 0._wp
     read (u, *) n
     do i = 1, n

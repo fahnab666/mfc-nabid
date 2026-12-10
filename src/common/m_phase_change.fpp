@@ -116,6 +116,9 @@ contains
                                 rhoe = rhoe - 0.5_wp*q_cons_vf(i)%sf(j, k, l)**2/rho
                             end do
                         end if
+                        ! Advection can leave a trace phase with a mass slightly below zero, for which no equilibrium exists. Such a
+                        ! phase is absent for the solve, and its conserved mass is left as it is.
+                        mj = max(mj, 0._wp); ma = max(ma, 0._wp)
                         guess = q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l)
                         if (relax_model == 7) then
                             call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, &
