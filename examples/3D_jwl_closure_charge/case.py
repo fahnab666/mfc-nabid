@@ -31,7 +31,7 @@ closure = {"cw": 1, "ed": 2, "additive": 3}.get(mode, 0)
 if mode not in ("pt", "matrix", "frozen", "cw", "ed", "additive") or ambient not in ("air", "water"):
     raise ValueError("unknown MFC_JWL_MODE or MFC_JWL_AMBIENT")
 
-A, B, R1, R2, omega, rho0, cv_j, t0 = 2e10, 1e8, 4.0, 1.1, 0.3, 1000.0, 1000.0, 300.0
+A, B, R1, R2, omega, rho0, cv_j, t0 = 2e10, 1e8, 4.0, 1.1, 0.3, 1000.0, 1000.0, 0.0
 if ambient == "air":
     gamma_a, pi_a, cv_a, rho_r, eos_a = 0.4, 0.0, 718.0, 1.2, "ideal_gas"
 else:

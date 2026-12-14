@@ -13,7 +13,7 @@ module m_phase_change
     use m_mpi_proxy
     use m_variables_conversion
     use m_eos
-    use m_jwl_pt, only: jwl_pt_parameters, s_jwl_pt_equilibrium, s_jwl_pt_equilibrium_matrix
+    use m_jwl_pt, only: jwl_pt_parameters, s_fast_pt, s_jwl_pt_equilibrium_matrix
     use m_mpi_common, only: s_prohibit_abort, s_mpi_allreduce_sum, s_mpi_allreduce_max
     use ieee_arithmetic
     use m_helper_basic
@@ -124,8 +124,7 @@ contains
                             call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, &
                                                              & c2, converged, nit)
                         else
-                            call s_jwl_pt_equilibrium(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, c2, &
-                                                      & converged, nit)
+                            call s_fast_pt(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, c2, converged, nit)
                         end if
                         if (mj > 0._wp .and. ma > 0._wp) then
                             solves = solves + 1._wp
