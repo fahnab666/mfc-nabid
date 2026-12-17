@@ -13,7 +13,7 @@ module m_phase_change
     use m_mpi_proxy
     use m_variables_conversion
     use m_eos
-    use m_jwl_pt, only: jwl_pt_parameters, s_fast_pt, s_jwl_pt_equilibrium_matrix
+    use m_jwl_pt, only: jwl_pt_parameters, s_fast_pt_relax, s_jwl_pt_equilibrium_matrix
     use m_mpi_common, only: s_prohibit_abort, s_mpi_allreduce_sum, s_mpi_allreduce_max
     use ieee_arithmetic
     use m_helper_basic
@@ -40,7 +40,8 @@ module m_phase_change
     $:GPU_DECLARE(create='[pt_jwl, pt_ambient, pt_material]')
 
     !> Rank-local JWL PT cost: mixed-cell solves, their Newton updates, the largest count, and wall time of the relaxation loop.
-    real(wp) :: pt_solves = 0._wp, pt_updates = 0._wp, pt_update_max = 0._wp, pt_seconds = 0._wp, pt_cells = 0._wp
+    real(wp) :: pt_solves = 0._wp, pt_updates = 0._wp, pt_update_max = 0._wp, pt_seconds = 0._wp, pt_cells = 0._wp, &
+         & pt_cold_mix = 0._wp, pt_hot_mix = 0._wp, pt_hot_rej = 0._wp
 
 contains
 
@@ -88,18 +89,19 @@ contains
         type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_vf
         type(integer_field), optional, intent(in)              :: ib_markers
         real(wp)                                               :: mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess
-        real(wp)                                               :: solves, updates, update_max
+        real(wp)                                               :: solves, updates, update_max, cold_mix, hot_mix, hot_rej_cnt, yj
         integer                                                :: j, k, l, i, failures, nit
         integer(kind=8)                                        :: clock0, clock1, rate
-        logical                                                :: converged, mask_ib, solid_cell
+        logical                                                :: converged, mask_ib, solid_cell, hot_rej
 
         failures = 0
         solves = 0._wp; updates = 0._wp; update_max = 0._wp
+        cold_mix = 0._wp; hot_mix = 0._wp; hot_rej_cnt = 0._wp
         mask_ib = present(ib_markers)
         call system_clock(clock0, rate)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, i, nit, converged, &
-                            & solid_cell]', firstprivate='[mask_ib]', reduction='[[failures], [solves, updates], [update_max]]', &
-                            & reductionOp='[+, +, MAX]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, yj, i, nit, converged, &
+                            & solid_cell, hot_rej]', firstprivate='[mask_ib]', reduction='[[failures], [solves, updates, &
+                            & cold_mix, hot_mix, hot_rej_cnt], [update_max]]', reductionOp='[+, +, MAX]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -120,16 +122,26 @@ contains
                         ! phase is absent for the solve, and its conserved mass is left as it is.
                         mj = max(mj, 0._wp); ma = max(ma, 0._wp)
                         guess = q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l)
+                        hot_rej = .false.
                         if (relax_model == 7) then
                             call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, &
                                                              & c2, converged, nit)
                         else
-                            call s_fast_pt(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, c2, converged, nit)
+                            call s_fast_pt_relax(mj, ma, rhoe, guess, jwl_pt_start, pt_material, aj, aa, converged, nit, hot_rej)
                         end if
                         if (mj > 0._wp .and. ma > 0._wp) then
                             solves = solves + 1._wp
                             updates = updates + real(nit, wp)
                             update_max = max(update_max, real(nit, wp))
+                            yj = mj/(mj + ma)
+                            if (yj > 1.e-6_wp .and. yj < 1._wp - 1.e-6_wp) then
+                                if (guess > 1.e-6_wp .and. guess < 1._wp - 1.e-6_wp) then
+                                    hot_mix = hot_mix + 1._wp
+                                    if (hot_rej) hot_rej_cnt = hot_rej_cnt + 1._wp
+                                else
+                                    cold_mix = cold_mix + 1._wp
+                                end if
+                            end if
                         end if
                         if (converged) then
                             q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l) = aj
@@ -146,6 +158,7 @@ contains
         pt_seconds = pt_seconds + real(clock1 - clock0, wp)/real(rate, wp)
         pt_cells = pt_cells + real((m + 1)*(n + 1)*(p + 1), wp)
         pt_solves = pt_solves + solves; pt_updates = pt_updates + updates; pt_update_max = max(pt_update_max, update_max)
+        pt_cold_mix = pt_cold_mix + cold_mix; pt_hot_mix = pt_hot_mix + hot_mix; pt_hot_rej = pt_hot_rej + hot_rej_cnt
         @:PROHIBIT(failures > 0, 'JWL PT relaxation failed: no converged positive, hyperbolic equilibrium in one or more cells.')
 
     end subroutine s_relax_jwl_pt
@@ -587,12 +600,15 @@ contains
     !> Finalize the phase change module
     impure subroutine s_finalize_relaxation_solver_module
 
-        real(wp) :: solves, updates, update_max, seconds, cells
+        real(wp) :: solves, updates, update_max, seconds, cells, cold_mix, hot_mix, hot_rej, tot_mix
 
         if (pt_jwl == 0) return
         call s_mpi_allreduce_sum(pt_solves, solves)
         call s_mpi_allreduce_sum(pt_updates, updates)
         call s_mpi_allreduce_sum(pt_cells, cells)
+        call s_mpi_allreduce_sum(pt_cold_mix, cold_mix)
+        call s_mpi_allreduce_sum(pt_hot_mix, hot_mix)
+        call s_mpi_allreduce_sum(pt_hot_rej, hot_rej)
         call s_mpi_allreduce_max(pt_update_max, update_max)
         call s_mpi_allreduce_max(pt_seconds, seconds)
         if (proc_rank == 0) then
@@ -600,6 +616,10 @@ contains
             print '(A,ES12.5,A,ES12.5)', '   cells visited ', cells, ', mixed-cell solves ', solves
             if (solves > 0._wp) print '(A,F10.4,A,I0)', '   Newton updates per solve: mean ', updates/solves, ', max ', &
                 & nint(update_max)
+            tot_mix = cold_mix + hot_mix
+            if (tot_mix > 0._wp) print '(A,ES12.5,A,ES12.5,A,F7.3,A,ES12.5,A,F7.3,A)', &
+                & '   mixing zone (1e-6 < Y < 1-1e-6): newly mixed ', cold_mix, ', persistently mixed ', hot_mix, ' (f_cold=', &
+                & 100._wp*cold_mix/tot_mix, '%), hot rejected ', hot_rej, ' (f_rej=', 100._wp*hot_rej/max(hot_mix, 1._wp), '%)'
             print '(A,ES12.5,A)', '   wall time in the relaxation loop (slowest rank) ', seconds, ' s'
             if (cells > 0._wp) print '(A,ES12.5,A)', '   per cell visited (all ranks) ', seconds*real(num_procs, &
                 & wp)/cells*1.e9_wp, ' ns rank-time'

@@ -14,7 +14,7 @@ module m_jwl_pt
 
     private
     public :: jwl_pt_parameters, s_jwl_pt_equilibrium, s_jwl_pt_equilibrium_matrix, s_pt_cw_guess, s_jwl_wall_density, &
-        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law, s_fast_pt
+        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law, s_fast_pt, s_fast_pt_relax
 
     !> Volume-fraction rules (jwl_pt_start): the Fast PT start, or with jwl_pt_rule the closure itself.
     integer, parameter, public :: pt_rule_default = 0, pt_rule_cw = 1, pt_rule_cws = 2, pt_rule_tsg_rho = 3, pt_rule_tsg_cw = 4, &
@@ -867,7 +867,7 @@ contains
         call s_pt_single_phase(mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, done)
         if (done) return
         x0 = log(mj) - log(ma)
-        if (alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
+        if (start == pt_rule_default .and. alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
             x0 = log(alpha_guess) - log(1._wp - alpha_guess)
             call s_pt_accept(x0, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
             if (ok) return
@@ -950,12 +950,13 @@ contains
     !! search on the bracket [sU, sL] of the ambient volume fraction, where L points have T <= tau and U points have T > tau and F <
     !! 0. Each step tries the Newton point from U or the zero of the chord of the concave T, and a bisection follows any step that
     !! did not halve the bracket. ns counts the steps; ok is false when no such point is resolvable.
-    subroutine s_fast_pt_start(mj, ma, rhoe, mat, aj, aa, ns, ok)
+    subroutine s_fast_pt_start(mj, ma, rhoe, mat, have_u, su0, tu0, fu0, dfu0, sl0, aj, aa, ns, ok)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
-        real(wp), intent(in)                :: mj, ma, rhoe
+        real(wp), intent(in)                :: mj, ma, rhoe, su0, tu0, fu0, dfu0, sl0
         type(jwl_pt_parameters), intent(in) :: mat
+        logical, intent(in)                 :: have_u
         real(wp), intent(out)               :: aj, aa
         integer, intent(out)                :: ns
         logical, intent(out)                :: ok
@@ -968,23 +969,28 @@ contains
         ecmax = (mat%a/mat%r1 + mat%b/mat%r2)/mat%rho0
         call s_pt_sg_fraction(mj, ma, rhoe, mat, aj, aa, inside)
         sl = 1._wp; have_tl = .false.; tl = 0._wp
-        if (inside) then
-            sl = aa
-            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, tl, tp, f, df, bm)
+        if (inside) sl = aa
+        if (sl0 < sl) sl = sl0
+        if (sl < 1._wp) then
+            call s_pt_residual(1._wp - sl, sl, mj, ma, rhoe, mat, tl, tp, f, df, bm)
             have_tl = .true.
         end if
         if (mat%air /= 0) then
             tau = 8._wp*epsilon(1._wp)*(abs(re) + mj*ecmax)/(mj*mat%cv_j + ma*mat%cv_a)
         else
             ec = ecmax
-            if (inside) call s_pt_curve(mj/aj, mat, ec, pc, dpc)
+            if (sl < 1._wp) call s_pt_curve(mj/(1._wp - sl), mat, ec, pc, dpc)
             tau = 8._wp*epsilon(1._wp)*(abs(re) + mj*ec + mat%pi_a*sl)/(mj*mat%cv_j + ma*mat%cv_a)
         end if
-        ok = inside .and. tl > tau
+        ok = inside .and. sl == aa .and. tl > tau
         if (ok) return
-        su = 0._wp
-        call s_pt_residual(1._wp, 0._wp, mj, ma, rhoe, mat, tu, tp, fu, dfu, bm)
-        if (.not. tu > tau) return
+        if (have_u .and. tu0 > tau .and. su0 < sl) then
+            su = su0; tu = tu0; fu = fu0; dfu = dfu0
+        else
+            su = 0._wp
+            call s_pt_residual(1._wp, 0._wp, mj, ma, rhoe, mat, tu, tp, fu, dfu, bm)
+            if (.not. tu > tau) return
+        end if
         x = su + fu/dfu
         accel = .true.; wb = sl - su
         do k = 1, 400
@@ -1036,8 +1042,8 @@ contains
         real(wp)                            :: aj2, aa2, t2, tp2, f2, df2, bm2, re, ec, pc, dpc, cva, rg, drg
         real(wp)                            :: pc2, dpc2, cva2, rg2, drg2, temp_best, bm_best, pc_best, dpc_best
         real(wp)                            :: cva_best, rg_best, drg_best, rho, rj, ra, yj, ya, jp, jt, ap, at
-        real(wp)                            :: vp, vt, ep, et, dvs, dpct
-        logical                             :: done, have, trial
+        real(wp)                            :: vp, vt, ep, et, dvs, dpct, su0, tu0, fu0, dfu0, sl0
+        logical                             :: done, have, trial, have_u
         integer                             :: rule, n, ns
 
         nit = 0
@@ -1047,28 +1053,38 @@ contains
         tol = max(1.e-6_wp, 64._wp*epsilon(1._wp))
         ! An equilibrium with T > 0 exists exactly when the products filling the cell alone leave T > 0.
         re = rhoe - mj*mat%qv_j - ma*mat%qv_a
-        call s_pt_curve(mj, mat, ec, pc, dpc)
-        if (.not. (re > mj*ec)) return
-        n = 0; ns = 0; trial = .false.
-        if (alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
+        ec = (mat%a/mat%r1 + mat%b/mat%r2)/mat%rho0
+        if (.not. (mat%a >= 0._wp .and. mat%b >= 0._wp .and. re > mj*ec)) then
+            call s_pt_curve(mj, mat, ec, pc, dpc)
+            if (.not. (re > mj*ec)) return
+        end if
+        n = 0; ns = 0; trial = .false.; have_u = .false.; su0 = 0._wp; tu0 = 0._wp; fu0 = 0._wp; dfu0 = 0._wp; sl0 = 1._wp
+        if (start == pt_rule_default .and. alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
             aj = alpha_guess; aa = 1._wp - alpha_guess
             call s_pt_residual_full(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm, pc, dpc, cva, rg, drg)
             if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. ieee_is_finite(df)) then
                 if (f >= -tol*bm) then
                     trial = .true.
                 else if (df < 0._wp) then
+                    have_u = .true.; su0 = aa; tu0 = temp; fu0 = f; dfu0 = df
                     d = -f/df; aj2 = aj + d; aa2 = aa - d
-                    if (aj2 > 0._wp .and. aj2 < 1._wp .and. aa2 > 0._wp .and. aa2 < 1._wp) then
+                    if (aj2 > 0._wp .and. aa2 > 0._wp) then
                         call s_pt_residual_full(aj2, aa2, mj, ma, rhoe, mat, t2, tp2, f2, df2, bm2, pc2, dpc2, cva2, rg2, drg2)
                         if (t2 > 0._wp .and. ieee_is_finite(t2) .and. ieee_is_finite(f2) .and. ieee_is_finite(df2)) then
                             if (f2 >= -tol*bm2) then
                                 aj = aj2; aa = aa2; temp = t2; tp = tp2; f = f2; df = df2; bm = bm2
                                 pc = pc2; dpc = dpc2; cva = cva2; rg = rg2; drg = drg2
                                 n = 1; trial = .true.
+                            else
+                                su0 = aa2; tu0 = t2; fu0 = f2; dfu0 = df2
                             end if
+                        else if (t2 <= 0._wp) then
+                            sl0 = min(sl0, aa2)
                         end if
                     end if
                 end if
+            else if (temp <= 0._wp) then
+                sl0 = min(sl0, aa)
             end if
         end if
         if (.not. trial) then
@@ -1081,23 +1097,32 @@ contains
                     if (f >= -tol*bm) then
                         trial = .true.
                     else if (df < 0._wp) then
+                        if (.not. have_u .or. aa > su0) then
+                            have_u = .true.; su0 = aa; tu0 = temp; fu0 = f; dfu0 = df
+                        end if
                         d = -f/df; aj2 = aj + d; aa2 = aa - d
-                        if (aj2 > 0._wp .and. aj2 < 1._wp .and. aa2 > 0._wp .and. aa2 < 1._wp) then
+                        if (aj2 > 0._wp .and. aa2 > 0._wp) then
                             call s_pt_residual_full(aj2, aa2, mj, ma, rhoe, mat, t2, tp2, f2, df2, bm2, pc2, dpc2, cva2, rg2, drg2)
                             if (t2 > 0._wp .and. ieee_is_finite(t2) .and. ieee_is_finite(f2) .and. ieee_is_finite(df2)) then
                                 if (f2 >= -tol*bm2) then
                                     aj = aj2; aa = aa2; temp = t2; tp = tp2; f = f2; df = df2; bm = bm2
                                     pc = pc2; dpc = dpc2; cva = cva2; rg = rg2; drg = drg2
                                     n = 1; trial = .true.
+                                else if (aa2 > su0) then
+                                    su0 = aa2; tu0 = t2; fu0 = f2; dfu0 = df2
                                 end if
+                            else if (t2 <= 0._wp) then
+                                sl0 = min(sl0, aa2)
                             end if
                         end if
                     end if
+                else if (temp <= 0._wp) then
+                    sl0 = min(sl0, aa)
                 end if
             end if
         end if
         if (.not. trial) then
-            call s_fast_pt_start(mj, ma, rhoe, mat, aj, aa, ns, have)
+            call s_fast_pt_start(mj, ma, rhoe, mat, have_u, su0, tu0, fu0, dfu0, sl0, aj, aa, ns, have)
             nit = ns
             if (.not. have) return
             call s_pt_residual_full(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm, pc, dpc, cva, rg, drg)
@@ -1131,10 +1156,12 @@ contains
                     if (t2 > 0._wp) d = max(d, q - f2/df2)
                 end if
             end if
+            if (d >= aa) d = 0.5_wp*aa
+            if (-d >= aj) d = -0.5_wp*aj
             aj = aj + d; aa = aa - d
-            if (.not. (aj > 0._wp .and. aj < 1._wp .and. aa > 0._wp .and. aa < 1._wp)) return
+            if (.not. (aj > 0._wp .and. aa > 0._wp)) return
             call s_pt_residual_full(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm, pc, dpc, cva, rg, drg)
-            if (.not. (ieee_is_finite(f) .and. ieee_is_finite(df))) return
+            if (.not. (temp > 0._wp .and. ieee_is_finite(f) .and. ieee_is_finite(df))) return
         end do
         nit = n + ns
         if (mat%air /= 0) then
@@ -1169,6 +1196,179 @@ contains
 
     end subroutine s_fast_pt
 
+    !> Fast residual-only evaluation (no dpc, tp, gp, df) for the volume-fraction gate.
+    subroutine s_pt_residual_val(aj, aa, mj, ma, rhoe, mat, temp, f, bm)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: aj, aa, mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: temp, f, bm
+        real(wp)                            :: cm, re, rj, ec, pc, dpc, ua, cva, rg, drg
+
+        re = rhoe - mj*mat%qv_j - ma*mat%qv_a
+        rj = mj/aj
+        call s_pt_curve(rj, mat, ec, pc, dpc)
+        if (mat%air /= 0) then
+            temp = f_pt_air_temperature(mj*mat%cv_j, ma, re - mj*ec)
+            call s_pt_air(temp, ua, cva, rg, drg)
+            bm = ma*rg
+        else
+            rg = mat%gamma_a*mat%cv_a
+            cm = mj*mat%cv_j + ma*mat%cv_a; bm = ma*rg
+            temp = (re - mj*ec - mat%pi_a*aa)/cm
+        end if
+        f = aa*((pc + mat%pi_a)/temp + mj*mat%omega*mat%cv_j/aj) - bm
+
+    end subroutine s_pt_residual_val
+
+    !> Fast PT relaxation for flow callers that only need (aj, aa, ok, nit): skips pres, temp, c2 and uses residual-only gate.
+    subroutine s_fast_pt_relax(mj, ma, rhoe, alpha_guess, start, mat, aj, aa, ok, nit, hot_rej)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: mj, ma, rhoe, alpha_guess
+        integer, intent(in)                 :: start
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: aj, aa
+        logical, intent(out)                :: ok, hot_rej
+        integer, intent(out)                :: nit
+        real(wp)                            :: tol, temp, tp, f, df, bm, d, q, th, phi, phi_prev, phi_best, aj_best, aa_best
+        real(wp)                            :: aj2, aa2, t2, tp2, f2, df2, bm2, re, ec, pc, dpc, su0, tu0, fu0, dfu0, sl0
+        real(wp)                            :: temp_best
+        logical                             :: have, trial, have_u
+        integer                             :: rule, n, ns
+
+        nit = 0; hot_rej = .false.
+        if (.not. (mj >= 0._wp .and. ma >= 0._wp .and. mj + ma > 0._wp .and. ieee_is_finite(rhoe))) then
+            aj = 0._wp; aa = 0._wp; ok = .false.; return
+        end if
+        if (mj == 0._wp) then
+            aj = 0._wp; aa = 1._wp; ok = .true.; return
+        end if
+        if (ma == 0._wp) then
+            aj = 1._wp; aa = 0._wp; ok = .true.; return
+        end if
+        ok = .false.
+        tol = max(1.e-6_wp, 64._wp*epsilon(1._wp))
+        re = rhoe - mj*mat%qv_j - ma*mat%qv_a
+        ec = (mat%a/mat%r1 + mat%b/mat%r2)/mat%rho0
+        if (.not. (mat%a >= 0._wp .and. mat%b >= 0._wp .and. re > mj*ec)) then
+            call s_pt_curve(mj, mat, ec, pc, dpc)
+            if (.not. (re > mj*ec)) return
+        end if
+        n = 0; ns = 0; trial = .false.; have_u = .false.; su0 = 0._wp; tu0 = 0._wp; fu0 = 0._wp; dfu0 = 0._wp; sl0 = 1._wp
+        if (start == pt_rule_default .and. alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
+            aj = alpha_guess; aa = 1._wp - alpha_guess
+            call s_pt_residual_val(aj, aa, mj, ma, rhoe, mat, temp, f, bm)
+            if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. abs(f) <= tol*bm) then
+                ok = .true.; return
+            end if
+            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+            if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. ieee_is_finite(df)) then
+                if (f >= -tol*bm) then
+                    trial = .true.
+                else if (df < 0._wp) then
+                    have_u = .true.; su0 = aa; tu0 = temp; fu0 = f; dfu0 = df
+                    d = -f/df; aj2 = aj + d; aa2 = aa - d
+                    if (aj2 > 0._wp .and. aa2 > 0._wp) then
+                        call s_pt_residual(aj2, aa2, mj, ma, rhoe, mat, t2, tp2, f2, df2, bm2)
+                        if (t2 > 0._wp .and. ieee_is_finite(t2) .and. ieee_is_finite(f2) .and. ieee_is_finite(df2)) then
+                            if (f2 >= -tol*bm2) then
+                                aj = aj2; aa = aa2; temp = t2; tp = tp2; f = f2; df = df2; bm = bm2
+                                n = 1; trial = .true.
+                            else
+                                su0 = aa2; tu0 = t2; fu0 = f2; dfu0 = df2
+                            end if
+                        else if (t2 <= 0._wp) then
+                            sl0 = min(sl0, aa2)
+                        end if
+                    end if
+                end if
+            else if (temp <= 0._wp) then
+                sl0 = min(sl0, aa)
+            end if
+        end if
+        if (.not. trial) then
+            rule = f_pt_start(start, mat)
+            if (rule == pt_rule_default) rule = pt_rule_cw
+            call s_pt_rule_fraction(rule, mj, ma, rhoe, mat, aj, aa, have)
+            if (have) then
+                call s_pt_residual_val(aj, aa, mj, ma, rhoe, mat, temp, f, bm)
+                if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. abs(f) <= tol*bm) then
+                    ok = .true.; return
+                end if
+                call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+                if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. ieee_is_finite(df)) then
+                    if (f >= -tol*bm) then
+                        trial = .true.
+                    else if (df < 0._wp) then
+                        if (.not. have_u .or. aa > su0) then
+                            have_u = .true.; su0 = aa; tu0 = temp; fu0 = f; dfu0 = df
+                        end if
+                        d = -f/df; aj2 = aj + d; aa2 = aa - d
+                        if (aj2 > 0._wp .and. aa2 > 0._wp) then
+                            call s_pt_residual(aj2, aa2, mj, ma, rhoe, mat, t2, tp2, f2, df2, bm2)
+                            if (t2 > 0._wp .and. ieee_is_finite(t2) .and. ieee_is_finite(f2) .and. ieee_is_finite(df2)) then
+                                if (f2 >= -tol*bm2) then
+                                    aj = aj2; aa = aa2; temp = t2; tp = tp2; f = f2; df = df2; bm = bm2
+                                    n = 1; trial = .true.
+                                else if (aa2 > su0) then
+                                    su0 = aa2; tu0 = t2; fu0 = f2; dfu0 = df2
+                                end if
+                            else if (t2 <= 0._wp) then
+                                sl0 = min(sl0, aa2)
+                            end if
+                        end if
+                    end if
+                else if (temp <= 0._wp) then
+                    sl0 = min(sl0, aa)
+                end if
+            end if
+        end if
+        if (.not. trial) then
+            call s_fast_pt_start(mj, ma, rhoe, mat, have_u, su0, tu0, fu0, dfu0, sl0, aj, aa, ns, have)
+            nit = ns
+            if (.not. have) return
+            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+        end if
+        phi_prev = huge(1._wp); phi_best = huge(1._wp); aj_best = aj; aa_best = aa; temp_best = temp
+        do
+            phi = f/bm
+            if (abs(phi) < abs(phi_best)) then
+                phi_best = phi; aj_best = aj; aa_best = aa; temp_best = temp
+            end if
+            if (abs(phi) <= tol) exit
+            d = -f/df
+            if ((n > 0 .and. abs(phi) >= abs(phi_prev)) .or. n >= 200 .or. abs(d) <= 2._wp*epsilon(1._wp)*min(aj, aa)) then
+                aj = aj_best; aa = aa_best; temp = temp_best
+                exit
+            end if
+            n = n + 1; phi_prev = phi
+            th = d*tp/temp
+            if (f > 0._wp .and. th > 0.5_wp .and. th < 1._wp) then
+                q = d/(1._wp - th)
+                if (q < aa) then
+                    call s_pt_residual(aj + q, aa - q, mj, ma, rhoe, mat, t2, tp2, f2, df2, bm2)
+                    if (t2 > 0._wp .and. f2 >= 0._wp) then
+                        aj = aj + q; aa = aa - q; temp = t2; tp = tp2; f = f2; df = df2; bm = bm2
+                        cycle
+                    end if
+                    if (t2 > 0._wp) d = max(d, q - f2/df2)
+                end if
+            end if
+            if (d >= aa) d = 0.5_wp*aa
+            if (-d >= aj) d = -0.5_wp*aj
+            aj = aj + d; aa = aa - d
+            if (.not. (aj > 0._wp .and. aa > 0._wp)) return
+            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+            if (.not. (temp > 0._wp .and. ieee_is_finite(f) .and. ieee_is_finite(df))) return
+        end do
+        nit = n + ns
+        ok = ieee_is_finite(temp) .and. temp > 0._wp
+
+    end subroutine s_fast_pt_relax
+
     !> Full PT equilibrium in (rho_j, rho_a, T, p) by a scaled 4x4 Newton system: from the given volume fraction, then, if that
     !! fails or none is usable, from the CW predictor (else alpha_j = Y_j).
     subroutine s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit)
@@ -1194,7 +1394,7 @@ contains
             ok = .false.
             return
         end if
-        if (alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
+        if (rule /= pt_rule_ed .and. alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
             call s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok, nit)
             if (ok) return
         end if
