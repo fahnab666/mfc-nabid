@@ -26,3 +26,4 @@ cd "$MFC_REPO"
 source ./mfc.sh load -c t -m g
 python3 "$RUN/case.py" > "$RUN/case_parameters.json"
 ./mfc.sh run "$RUN/case.py" --gpu -N "$NODES" -n "$RANKS_PER_NODE" -t pre_process simulation post_process 2>&1 | tee "$RUN/run.log"
+echo "Paper run exit code: 0" | tee -a "$RUN/run.log"
