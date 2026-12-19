@@ -14,7 +14,7 @@ module m_jwl_pt
 
     private
     public :: jwl_pt_parameters, s_jwl_pt_equilibrium, s_jwl_pt_equilibrium_matrix, s_pt_cw_guess, s_jwl_wall_density, &
-        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law, s_fast_pt, s_fast_pt_relax
+        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law, s_fast_pt, s_fast_pt_relax, s_pt_diag_eval
 
     !> Volume-fraction rules (jwl_pt_start): the Fast PT start, or with jwl_pt_rule the closure itself.
     integer, parameter, public :: pt_rule_default = 0, pt_rule_cw = 1, pt_rule_cws = 2, pt_rule_tsg_rho = 3, pt_rule_tsg_cw = 4, &
@@ -627,7 +627,7 @@ contains
     end subroutine s_pt_sound
 
     !> Accept only a finite, positive, hyperbolic equilibrium with a measured pressure residual.
-    subroutine s_pt_accept(x, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
+    subroutine s_pt_accept(x, mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, tol_in)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -635,10 +635,14 @@ contains
         type(jwl_pt_parameters), intent(in) :: mat
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok
+        real(wp), intent(in), optional      :: tol_in
         real(wp)                            :: pj, pa, residual, derivative, tol, roundoff, scale, allowance
 
         call s_pt_trial(x, mj, ma, rhoe, mat, aj, aa, temp, pj, pa, residual, derivative)
         tol = max(64._wp*epsilon(1._wp), 1.e-10_wp)
+        if (present(tol_in)) then
+            if (tol_in > 0._wp) tol = max(64._wp*epsilon(1._wp), tol_in)
+        end if
         pres = pj
         ! Subtracting the ambient stiffness has an unavoidable precision-dependent error bound.
         roundoff = 8._wp*epsilon(1._wp)*(abs(pa + mat%pi_a) + abs(mat%pi_a))
@@ -1028,7 +1032,7 @@ contains
     !! there, at once or after one Newton step; otherwise s_fast_pt_start supplies the start. From F >= 0 the iterates rise to the
     !! root, so the loop ends at |F|/bm <= tol or at the rounding floor, where the best iterate is returned. A step on T F replaces
     !! the Newton step where T still changes fast. nit counts Newton steps and start-phase steps.
-    subroutine s_fast_pt(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit)
+    subroutine s_fast_pt(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit, tol_in)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -1038,6 +1042,7 @@ contains
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok
         integer, intent(out)                :: nit
+        real(wp), intent(in), optional      :: tol_in
         real(wp)                            :: tol, tp, f, df, bm, d, q, th, phi, phi_prev, phi_best, aj_best, aa_best
         real(wp)                            :: aj2, aa2, t2, tp2, f2, df2, bm2, re, ec, pc, dpc, cva, rg, drg
         real(wp)                            :: pc2, dpc2, cva2, rg2, drg2, temp_best, bm_best, pc_best, dpc_best
@@ -1051,6 +1056,9 @@ contains
         if (done) return
         ok = .false.
         tol = max(1.e-6_wp, 64._wp*epsilon(1._wp))
+        if (present(tol_in)) then
+            if (tol_in > 0._wp) tol = max(tol_in, 64._wp*epsilon(1._wp))
+        end if
         ! An equilibrium with T > 0 exists exactly when the products filling the cell alone leave T > 0.
         re = rhoe - mj*mat%qv_j - ma*mat%qv_a
         ec = (mat%a/mat%r1 + mat%b/mat%r2)/mat%rho0
@@ -1223,7 +1231,7 @@ contains
     end subroutine s_pt_residual_val
 
     !> Fast PT relaxation for flow callers that only need (aj, aa, ok, nit): skips pres, temp, c2 and uses residual-only gate.
-    subroutine s_fast_pt_relax(mj, ma, rhoe, alpha_guess, start, mat, aj, aa, ok, nit, hot_rej)
+    subroutine s_fast_pt_relax(mj, ma, rhoe, alpha_guess, start, mat, aj, aa, ok, nit, hot_rej, tol_in)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -1233,6 +1241,7 @@ contains
         real(wp), intent(out)               :: aj, aa
         logical, intent(out)                :: ok, hot_rej
         integer, intent(out)                :: nit
+        real(wp), intent(in), optional      :: tol_in
         real(wp)                            :: tol, temp, tp, f, df, bm, d, q, th, phi, phi_prev, phi_best, aj_best, aa_best
         real(wp)                            :: aj2, aa2, t2, tp2, f2, df2, bm2, re, ec, pc, dpc, su0, tu0, fu0, dfu0, sl0
         real(wp)                            :: temp_best
@@ -1251,6 +1260,9 @@ contains
         end if
         ok = .false.
         tol = max(1.e-6_wp, 64._wp*epsilon(1._wp))
+        if (present(tol_in)) then
+            if (tol_in > 0._wp) tol = max(tol_in, 64._wp*epsilon(1._wp))
+        end if
         re = rhoe - mj*mat%qv_j - ma*mat%qv_a
         ec = (mat%a/mat%r1 + mat%b/mat%r2)/mat%rho0
         if (.not. (mat%a >= 0._wp .and. mat%b >= 0._wp .and. re > mj*ec)) then
@@ -1371,7 +1383,7 @@ contains
 
     !> Full PT equilibrium in (rho_j, rho_a, T, p) by a scaled 4x4 Newton system: from the given volume fraction, then, if that
     !! fails or none is usable, from the CW predictor (else alpha_j = Y_j).
-    subroutine s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit)
+    subroutine s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, alpha_guess, start, mat, pres, temp, aj, aa, c2, ok, nit, tol_in)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -1381,6 +1393,7 @@ contains
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok
         integer, intent(out)                :: nit
+        real(wp), intent(in), optional      :: tol_in
         real(wp)                            :: alpha_cw, aa0
         logical                             :: done, cw_ok
         integer                             :: rule
@@ -1395,7 +1408,7 @@ contains
             return
         end if
         if (rule /= pt_rule_ed .and. alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
-            call s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok, nit)
+            call s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok, nit, tol_in)
             if (ok) return
         end if
         if (rule == pt_rule_default) then
@@ -1404,13 +1417,13 @@ contains
             call s_pt_rule_fraction(rule, mj, ma, rhoe, mat, alpha_cw, aa0, cw_ok)
         end if
         if (.not. cw_ok) alpha_cw = mj/(mj + ma)
-        call s_pt_matrix_newton(mj, ma, rhoe, alpha_cw, mat, pres, temp, aj, aa, c2, ok, nit)
+        call s_pt_matrix_newton(mj, ma, rhoe, alpha_cw, mat, pres, temp, aj, aa, c2, ok, nit, tol_in)
 
     end subroutine s_jwl_pt_equilibrium_matrix
 
     !> Damped 4x4 Newton from the split alpha_guess. Every iterate is tested with the Fast PT acceptance, so the pressure tolerance
     !! is relative to p and the returned state conserves energy exactly.
-    subroutine s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok, nit)
+    subroutine s_pt_matrix_newton(mj, ma, rhoe, alpha_guess, mat, pres, temp, aj, aa, c2, ok, nit, tol_in)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -1419,6 +1432,7 @@ contains
         real(wp), intent(out)               :: pres, temp, aj, aa, c2
         logical, intent(out)                :: ok
         integer, intent(inout)              :: nit
+        real(wp), intent(in), optional      :: tol_in
         real(wp)                            :: rho, x(4), f(4), jac(4, 4), step(4), trial(4), ft(4), jt(4, 4)
         real(wp)                            :: tscale, scale, norm0, norm1, damp, aguess, pj, pa, residual, derivative
         integer                             :: it, ls
@@ -1433,7 +1447,7 @@ contains
         call s_pt_trial(log(aguess) - log(1._wp - aguess), mj, ma, rhoe, mat, aj, aa, temp, pj, pa, residual, derivative)
         x(1) = mj/(rho*aj); x(2) = ma/(rho*aa); x(3) = max(temp/tscale, 1.e-8_wp); x(4) = max(pj/scale, 1.e-8_wp)
         do it = 1, 2000
-            call s_pt_accept(log(mj*x(2)) - log(ma*x(1)), mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok)
+            call s_pt_accept(log(mj*x(2)) - log(ma*x(1)), mj, ma, rhoe, mat, pres, temp, aj, aa, c2, ok, tol_in)
             if (ok) return
             nit = nit + 1
             call s_pt_matrix_system(x, mj, ma, rhoe, mat, rho, tscale, scale, f, jac)
@@ -1523,5 +1537,54 @@ contains
         ok = all(ieee_is_finite(x))
 
     end subroutine s_pt_solve4
+
+    !> Optional post-solve diagnostics: detect F < 0 (above-root) return, optionally apply one admissible below-root Newton step,
+    !! and measure the mixed-cell sound-speed ratio c_HLLC / c_PT for constant-caloric mixtures.
+    subroutine s_pt_diag_eval(mj, ma, rhoe, mat, aj, aa, restore, above_root, restored, changed, ratio, ratio_ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        real(wp), intent(in)                :: mj, ma, rhoe
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(inout)             :: aj, aa
+        logical, intent(in)                 :: restore
+        logical, intent(out)                :: above_root, restored, changed, ratio_ok
+        real(wp), intent(out)               :: ratio
+        real(wp)                            :: temp, tp, f, df, bm, d, aj2, aa2, t2, tp2, f2, df2, bm2
+        real(wp)                            :: rho, rj, ra, ec, pc, dpc, pres, c2_pt, kj, ka, c2_hllc
+        logical                             :: ok_pt
+
+        above_root = .false.; restored = .false.; changed = .false.; ratio = 0._wp; ratio_ok = .false.
+        if (.not. (mj > 0._wp .and. ma > 0._wp .and. aj > 0._wp .and. aa > 0._wp)) return
+        call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
+        above_root = (temp > 0._wp .and. ieee_is_finite(f) .and. f < 0._wp)
+        if (restore .and. above_root .and. ieee_is_finite(df) .and. df < 0._wp) then
+            d = -f/df
+            aj2 = aj + d; aa2 = aa - d
+            if (aj2 > 0._wp .and. aa2 > 0._wp .and. ieee_is_finite(aj2) .and. ieee_is_finite(aa2)) then
+                call s_pt_residual(aj2, aa2, mj, ma, rhoe, mat, t2, tp2, f2, df2, bm2)
+                if (t2 > 0._wp .and. ieee_is_finite(f2) .and. f2 >= 0._wp) then
+                    restored = .true.
+                    changed = (aj2 /= aj .or. aa2 /= aa)
+                    aj = aj2; aa = aa2; temp = t2
+                end if
+            end if
+        end if
+        if (mat%air /= 0 .or. .not. (temp > 0._wp .and. ieee_is_finite(temp))) return
+        rho = mj + ma; rj = mj/aj; ra = ma/aa
+        call s_pt_curve(rj, mat, ec, pc, dpc)
+        pres = mat%gamma_a*ra*mat%cv_a*temp - mat%pi_a
+        if (.not. (ieee_is_finite(pres) .and. pres + mat%pi_a > 0._wp)) return
+        call s_pt_sound(mj, ma, aj, aa, pres, temp, mat, c2_pt, ok_pt)
+        if (.not. (ok_pt .and. c2_pt > 0._wp)) return
+        kj = rj*(dpc + mat%omega*(1._wp + mat%omega)*mat%cv_j*temp)
+        ka = (1._wp + mat%gamma_a)*(pres + mat%pi_a)
+        c2_hllc = (aj*kj + aa*ka)/rho
+        if (c2_hllc > 0._wp .and. ieee_is_finite(c2_hllc/c2_pt)) then
+            ratio = sqrt(c2_hllc/c2_pt)
+            ratio_ok = ieee_is_finite(ratio)
+        end if
+
+    end subroutine s_pt_diag_eval
 
 end module m_jwl_pt

@@ -1408,6 +1408,10 @@ which define initial velocity profiles and perturbations.
 | `ptgalpha_eps`         | Real    | tolerance of the Newton Solver to activate pTg-equilibrium |
 | `jwl_pt_start`         | Integer | Start of the JWL pT solve: [0] default (CW, or TSG(CWS) for a stiffened ambient); [1] CW; [2] CWS; [3] TSG(rho); [4] TSG(CW); [5] TSG(CWS); [6] equal density; [7] stiffened-gas root |
 | `jwl_closure`          | Integer | Closed-form JWL mixture closure with `relax = F`: [0] none; [1] CW; [2] equal density; [3] additive |
+| `jwl_pt_tol`           | Real    | Optional Fast PT scaled residual tolerance (0 uses legacy default 1e-6) |
+| `jwl_matrix_tol`       | Real    | Optional 4x4 PT Newton relative pressure tolerance (0 uses legacy default 1e-10) |
+| `jwl_pt_diagnostics`   | Logical | Report above-root returns and mixed-cell HLLC/PT sound-speed ratio statistics |
+| `jwl_pt_restore`       | Logical | Take one admissible below-root Newton restoration step when a solve returns F < 0 |
 
 - `relax` Activates the Phase Change model.
 
@@ -1420,6 +1424,14 @@ which define initial velocity profiles and perturbations.
 - `jwl_pt_start` Selects the volume fraction that starts the JWL pT solve (`relax_model = 5` or `7`). A split carried from the previous step is tried first. The default [0] gates the composition-weighted (CW) split for an ideal-gas ambient and the tangent stiffened gas at the CWS split, TSG(CWS), for a stiffened ambient, where the CW split often does not exist.
 
 - `jwl_closure` Replaces the per-phase JWL and ambient laws by one closed-form mixture law in (rho, Y, e) for two fluids with `model_eqns = 2`: [1] composition-weighted (CW), [2] equal density, [3] additive (each material at its partial density and the common temperature). It cannot be combined with relaxation, IBM, heat conduction or characteristic boundaries.
+
+- `jwl_pt_tol` Optional positive scaled-residual tolerance for Fast PT (`relax_model = 5`). Zero retains the legacy default `1e-6`.
+
+- `jwl_matrix_tol` Optional positive relative-pressure tolerance for the 4x4 PT Newton solver (`relax_model = 7`). Zero retains the legacy default `1e-10`.
+
+- `jwl_pt_diagnostics` When `T`, reports above-root (`F < 0`) return counts and mixed-cell HLLC/PT sound-speed ratio statistics in the end-of-run JWL PT cost report.
+
+- `jwl_pt_restore` When `T`, attempts one admissible below-root Newton restoration step after an above-root (`F < 0`) return and reports how many solves were restored and changed.
 
 #### JWL pressure-temperature equilibrium
 

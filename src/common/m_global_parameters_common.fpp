@@ -370,6 +370,10 @@ contains
         relax_model = dflt_int
         jwl_pt_start = 0
         jwl_closure = 0
+        jwl_pt_tol = 0._wp
+        jwl_matrix_tol = 0._wp
+        jwl_pt_diagnostics = .false.
+        jwl_pt_restore = .false.
         hypoelasticity = .false.
         cont_damage = .false.
         hyper_cleaning = .false.

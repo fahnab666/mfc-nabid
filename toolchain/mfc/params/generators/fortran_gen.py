@@ -35,6 +35,10 @@ _VALID_TARGETS = ("pre", "sim", "post")
 SIM_GPU_DECL_VARS = {
     "jwl_pt_start",
     "jwl_closure",
+    "jwl_pt_tol",
+    "jwl_matrix_tol",
+    "jwl_pt_diagnostics",
+    "jwl_pt_restore",
     "ADC_kappa",
     "Bx0",
     "Ca",

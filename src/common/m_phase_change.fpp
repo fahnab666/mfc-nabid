@@ -13,8 +13,8 @@ module m_phase_change
     use m_mpi_proxy
     use m_variables_conversion
     use m_eos
-    use m_jwl_pt, only: jwl_pt_parameters, s_fast_pt_relax, s_jwl_pt_equilibrium_matrix
-    use m_mpi_common, only: s_prohibit_abort, s_mpi_allreduce_sum, s_mpi_allreduce_max
+    use m_jwl_pt, only: jwl_pt_parameters, s_fast_pt_relax, s_jwl_pt_equilibrium_matrix, s_pt_diag_eval
+    use m_mpi_common, only: s_prohibit_abort, s_mpi_allreduce_sum, s_mpi_allreduce_min, s_mpi_allreduce_max
     use ieee_arithmetic
     use m_helper_basic
     use m_constants, only: model_eqns_5eq, model_eqns_6eq, eos_jwl, eos_ideal_gas, eos_stiffened_gas
@@ -41,7 +41,9 @@ module m_phase_change
 
     !> Rank-local JWL PT cost: mixed-cell solves, their Newton updates, the largest count, and wall time of the relaxation loop.
     real(wp) :: pt_solves = 0._wp, pt_updates = 0._wp, pt_update_max = 0._wp, pt_seconds = 0._wp, pt_cells = 0._wp, &
-         & pt_cold_mix = 0._wp, pt_hot_mix = 0._wp, pt_hot_rej = 0._wp
+         & pt_cold_mix = 0._wp, pt_hot_mix = 0._wp, pt_hot_rej = 0._wp, &
+         & pt_above_root = 0._wp, pt_restored = 0._wp, pt_changed = 0._wp, &
+         & pt_sound_count = 0._wp, pt_sound_sum = 0._wp, pt_sound_min = huge(1._wp), pt_sound_max = 0._wp
 
 contains
 
@@ -90,18 +92,26 @@ contains
         type(integer_field), optional, intent(in)              :: ib_markers
         real(wp)                                               :: mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess
         real(wp)                                               :: solves, updates, update_max, cold_mix, hot_mix, hot_rej_cnt, yj
+        real(wp)                                               :: above_cnt, rest_cnt, chg_cnt, snd_cnt, snd_sum, snd_min, snd_max
+        real(wp)                                               :: snd_ratio
         integer                                                :: j, k, l, i, failures, nit
         integer(kind=8)                                        :: clock0, clock1, rate
         logical                                                :: converged, mask_ib, solid_cell, hot_rej
+        logical                                                :: do_diag, above_root, restored, changed, ratio_ok
 
         failures = 0
         solves = 0._wp; updates = 0._wp; update_max = 0._wp
         cold_mix = 0._wp; hot_mix = 0._wp; hot_rej_cnt = 0._wp
+        above_cnt = 0._wp; rest_cnt = 0._wp; chg_cnt = 0._wp
+        snd_cnt = 0._wp; snd_sum = 0._wp; snd_min = huge(1._wp); snd_max = 0._wp
+        do_diag = (jwl_pt_diagnostics .or. jwl_pt_restore)
         mask_ib = present(ib_markers)
         call system_clock(clock0, rate)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, yj, i, nit, converged, &
-                            & solid_cell, hot_rej]', firstprivate='[mask_ib]', reduction='[[failures], [solves, updates, &
-                            & cold_mix, hot_mix, hot_rej_cnt], [update_max]]', reductionOp='[+, +, MAX]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, yj, snd_ratio, i, nit, &
+                            & converged, solid_cell, hot_rej, above_root, restored, changed, ratio_ok]', &
+                            & firstprivate='[mask_ib, do_diag]', reduction='[[failures], [solves, updates, cold_mix, hot_mix, &
+                            & hot_rej_cnt, above_cnt, rest_cnt, chg_cnt, snd_cnt, snd_sum], [update_max, snd_max], [snd_min]]', &
+                            & reductionOp='[+, +, MAX, MIN]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -125,9 +135,10 @@ contains
                         hot_rej = .false.
                         if (relax_model == 7) then
                             call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, &
-                                                             & c2, converged, nit)
+                                                             & c2, converged, nit, jwl_matrix_tol)
                         else
-                            call s_fast_pt_relax(mj, ma, rhoe, guess, jwl_pt_start, pt_material, aj, aa, converged, nit, hot_rej)
+                            call s_fast_pt_relax(mj, ma, rhoe, guess, jwl_pt_start, pt_material, aj, aa, converged, nit, hot_rej, &
+                                                 & jwl_pt_tol)
                         end if
                         if (mj > 0._wp .and. ma > 0._wp) then
                             solves = solves + 1._wp
@@ -144,6 +155,19 @@ contains
                             end if
                         end if
                         if (converged) then
+                            if (do_diag .and. mj > 0._wp .and. ma > 0._wp) then
+                                call s_pt_diag_eval(mj, ma, rhoe, pt_material, aj, aa, jwl_pt_restore, above_root, restored, &
+                                                    & changed, snd_ratio, ratio_ok)
+                                if (above_root) above_cnt = above_cnt + 1._wp
+                                if (restored) rest_cnt = rest_cnt + 1._wp
+                                if (changed) chg_cnt = chg_cnt + 1._wp
+                                if (ratio_ok) then
+                                    snd_cnt = snd_cnt + 1._wp
+                                    snd_sum = snd_sum + snd_ratio
+                                    snd_min = min(snd_min, snd_ratio)
+                                    snd_max = max(snd_max, snd_ratio)
+                                end if
+                            end if
                             q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l) = aj
                             q_cons_vf(eqn_idx%adv%beg + pt_ambient - 1)%sf(j, k, l) = aa
                         else
@@ -159,6 +183,15 @@ contains
         pt_cells = pt_cells + real((m + 1)*(n + 1)*(p + 1), wp)
         pt_solves = pt_solves + solves; pt_updates = pt_updates + updates; pt_update_max = max(pt_update_max, update_max)
         pt_cold_mix = pt_cold_mix + cold_mix; pt_hot_mix = pt_hot_mix + hot_mix; pt_hot_rej = pt_hot_rej + hot_rej_cnt
+        if (do_diag) then
+            pt_above_root = pt_above_root + above_cnt
+            pt_restored = pt_restored + rest_cnt
+            pt_changed = pt_changed + chg_cnt
+            pt_sound_count = pt_sound_count + snd_cnt
+            pt_sound_sum = pt_sound_sum + snd_sum
+            pt_sound_min = min(pt_sound_min, snd_min)
+            pt_sound_max = max(pt_sound_max, snd_max)
+        end if
         @:PROHIBIT(failures > 0, 'JWL PT relaxation failed: no converged positive, hyperbolic equilibrium in one or more cells.')
 
     end subroutine s_relax_jwl_pt
@@ -601,6 +634,7 @@ contains
     impure subroutine s_finalize_relaxation_solver_module
 
         real(wp) :: solves, updates, update_max, seconds, cells, cold_mix, hot_mix, hot_rej, tot_mix
+        real(wp) :: above_root, restored, changed, snd_cnt, snd_sum, snd_min, snd_max
 
         if (pt_jwl == 0) return
         call s_mpi_allreduce_sum(pt_solves, solves)
@@ -611,6 +645,15 @@ contains
         call s_mpi_allreduce_sum(pt_hot_rej, hot_rej)
         call s_mpi_allreduce_max(pt_update_max, update_max)
         call s_mpi_allreduce_max(pt_seconds, seconds)
+        if (jwl_pt_diagnostics .or. jwl_pt_restore) then
+            call s_mpi_allreduce_sum(pt_above_root, above_root)
+            call s_mpi_allreduce_sum(pt_restored, restored)
+            call s_mpi_allreduce_sum(pt_changed, changed)
+            call s_mpi_allreduce_sum(pt_sound_count, snd_cnt)
+            call s_mpi_allreduce_sum(pt_sound_sum, snd_sum)
+            call s_mpi_allreduce_min(pt_sound_min, snd_min)
+            call s_mpi_allreduce_max(pt_sound_max, snd_max)
+        end if
         if (proc_rank == 0) then
             print '(A,I0,A,I0)', ' JWL PT relaxation: relax_model ', relax_model, ', jwl_pt_start ', jwl_pt_start
             print '(A,ES12.5,A,ES12.5)', '   cells visited ', cells, ', mixed-cell solves ', solves
@@ -620,6 +663,17 @@ contains
             if (tot_mix > 0._wp) print '(A,ES12.5,A,ES12.5,A,F7.3,A,ES12.5,A,F7.3,A)', &
                 & '   mixing zone (1e-6 < Y < 1-1e-6): newly mixed ', cold_mix, ', persistently mixed ', hot_mix, ' (f_cold=', &
                 & 100._wp*cold_mix/tot_mix, '%), hot rejected ', hot_rej, ' (f_rej=', 100._wp*hot_rej/max(hot_mix, 1._wp), '%)'
+            if (jwl_pt_diagnostics .or. jwl_pt_restore) then
+                print '(A,ES12.5)', '   above-root returns ', above_root
+                print '(A,ES12.5)', '   above-root corrections ', restored
+                print '(A,ES12.5)', '   above-root changes ', changed
+                print '(A,ES12.5)', '   sound-speed ratio count ', snd_cnt
+                if (snd_cnt > 0._wp) then
+                    print '(A,ES12.5)', '   sound-speed ratio min ', snd_min
+                    print '(A,ES12.5)', '   sound-speed ratio mean ', snd_sum/snd_cnt
+                    print '(A,ES12.5)', '   sound-speed ratio max ', snd_max
+                end if
+            end if
             print '(A,ES12.5,A)', '   wall time in the relaxation loop (slowest rank) ', seconds, ' s'
             if (cells > 0._wp) print '(A,ES12.5,A)', '   per cell visited (all ranks) ', seconds*real(num_procs, &
                 & wp)/cells*1.e9_wp, ' ns rank-time'

@@ -842,9 +842,13 @@ def _load():
     # Relativity
     _r("relativity", LOG, {"relativity"})
 
-    # JWL mixtures: Fast PT start and closed-form closures
+    # JWL mixtures: Fast PT start, closed-form closures, and optional diagnostics
     _r("jwl_pt_start", INT, desc="Start of the JWL PT relaxation solve (relax_model 5 or 7)")
     _r("jwl_closure", INT, desc="Closed-form JWL/ambient closure in place of PT relaxation")
+    _r("jwl_pt_tol", REAL, desc="Optional Fast PT scaled residual tolerance (0 uses default 1e-6)")
+    _r("jwl_matrix_tol", REAL, desc="Optional 4x4 PT Newton relative pressure tolerance (0 uses default 1e-10)")
+    _r("jwl_pt_diagnostics", LOG, desc="Report above-root returns and mixed-cell HLLC/PT sound-speed ratio stats")
+    _r("jwl_pt_restore", LOG, desc="Take one below-root Newton restoration step when an above-root split is returned")
 
     # Other (no specific feature tag)
     for n in [
@@ -1448,7 +1452,7 @@ _decl(
     "ptgalpha_eps",
 )
 
-_nv(_ALL, "jwl_pt_start", "jwl_closure")
+_nv(_ALL, "jwl_pt_start", "jwl_closure", "jwl_pt_tol", "jwl_matrix_tol", "jwl_pt_diagnostics", "jwl_pt_restore")
 _nv(
     _ALL,
     "m",

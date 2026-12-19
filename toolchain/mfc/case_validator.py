@@ -1650,7 +1650,26 @@ class CaseValidator:
                 self.prohibit(cv is None or cv <= 0, f"T_wrt = T needs fluid_pp({i})%cv > 0")
         jwl_pt_start = self.get("jwl_pt_start", 0) or 0
         jwl_closure = self.get("jwl_closure", 0) or 0
+        jwl_pt_tol = self.get("jwl_pt_tol", 0.0) or 0.0
+        jwl_matrix_tol = self.get("jwl_matrix_tol", 0.0) or 0.0
+        jwl_pt_diagnostics = self.get("jwl_pt_diagnostics", "F") == "T"
+        jwl_pt_restore = self.get("jwl_pt_restore", "F") == "T"
         has_jwl_fluid = any(prefix == "jwl" for prefix in state_dependent.values())
+        self.prohibit(jwl_pt_tol < 0.0, "jwl_pt_tol must be nonnegative")
+        self.prohibit(jwl_matrix_tol < 0.0, "jwl_matrix_tol must be nonnegative")
+        self.prohibit(
+            jwl_pt_tol > 0.0 and not (has_jwl_fluid and self.get("relax", "F") == "T" and self.get("relax_model") in (5, 7)),
+            "jwl_pt_tol needs a JWL fluid and relax = T with relax_model = 5 or 7",
+        )
+        self.prohibit(
+            jwl_matrix_tol > 0.0 and not (has_jwl_fluid and self.get("relax", "F") == "T" and self.get("relax_model") in (5, 7)),
+            "jwl_matrix_tol needs a JWL fluid and relax = T with relax_model = 5 or 7",
+        )
+        self.prohibit(
+            (jwl_pt_diagnostics or jwl_pt_restore)
+            and not (has_jwl_fluid and self.get("relax", "F") == "T" and self.get("relax_model") in (5, 7)),
+            "jwl_pt_diagnostics and jwl_pt_restore need a JWL fluid and relax = T with relax_model = 5 or 7",
+        )
         self.prohibit(
             jwl_pt_start != 0 and not (has_jwl_fluid and self.get("relax", "F") == "T" and self.get("relax_model") in (5, 7)),
             "jwl_pt_start needs a JWL fluid and relax = T with relax_model = 5 or 7",
