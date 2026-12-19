@@ -4,6 +4,10 @@
 # flux: --queue=QUEUE
 # flux: --nodes=NODES
 # flux: --time-limit=TIME_LIMIT
+# flux: --output=2d_256_pt_water_start7.{{id}}.out
+# flux: --error=2d_256_pt_water_start7.{{id}}.err
+# flux: --exclusive
+# flux: --setattr=thp=always
 # Fill BANK, QUEUE, NODES and TIME_LIMIT above before using flux batch.
 set -euo pipefail
 : "${MFC_REPO:?Set MFC_REPO to the checkout of PT_paper_runs_2026-12-19}"
@@ -25,5 +29,5 @@ export MFC_PT_TOL=1e-10 MFC_MATRIX_TOL=1e-10 MFC_PT_DIAGNOSTICS=1 MFC_PT_RESTORE
 cd "$MFC_REPO"
 source ./mfc.sh load -c t -m g
 python3 "$RUN/case.py" > "$RUN/case_parameters.json"
-./mfc.sh run "$RUN/case.py" --gpu -N "$NODES" -n "$RANKS_PER_NODE" -t pre_process simulation post_process 2>&1 | tee "$RUN/run.log"
-echo "Paper run exit code: 0" | tee -a "$RUN/run.log"
+./mfc.sh run "$RUN/case.py" -c tuo --gpu mp -N "$NODES" -n "$RANKS_PER_NODE" -t pre_process simulation post_process 2>&1 | tee "$RUN/run.log"
+echo "Paper run finished: $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$RUN/run.log"
