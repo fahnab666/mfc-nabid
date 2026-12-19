@@ -87,7 +87,7 @@ module m_ibm
         & num_gps, f_ibm_fine_gps, s_ibm_tally_gps_by_body, s_ibm_check_bodies_on_one_rank, s_conserve_ib_mass, &
         & s_add_swept_cells, s_fill_uncovered_cells, s_ibm_set_conduction_temperature, s_ibm_restore_conduction_temperature, &
         & s_write_ib_conduction_temperature, s_read_ib_conduction_temperature, s_ibm_advance_wall_columns, s_wall_column_tcond, &
-        & f_wall_column_dt, s_ib_stop_at_x, ib_stop_hit
+        & f_wall_column_dt, s_ib_stop_at_x, ib_stop_hit, s_ibm_moving_wall_flux
 
     !> Ghost points at which the reacting-surface Newton solve did not reach its tolerance, so the point fell back to a chemically
     !! inert wall (keeping a prescribed Twall). Counted because that fallback is otherwise indistinguishable from a surface
@@ -3949,6 +3949,126 @@ contains
         end if
 
     end subroutine s_accumulate_ib_face_fluxes
+
+    !> Moving held-temperature walls (thermal_bc 1, 3): where the wall advances into a fluid cell, the face's contact moves with
+    !! the wall and carries the warm ghost-side Riemann state (the symmetric ghost holds image-point gas) at rate rho_s V. Replace
+    !! that gas by the gas at the face: same pressure and velocity, the temperature halfway between the conduction ghost and the
+    !! fluid cell. At fixed pressure rho e is unchanged, so only the mass (rho_s (T_s/T_f - 1) V) and its momentum and kinetic
+    !! energy at the wall velocity change. Relative flow through the face is left to the Riemann solver. The
+    !! fluid cell's RHS and flux_rsx_vf (for the body's bookkeeping) take the same correction. Fixed bodies are untouched.
+    subroutine s_ibm_moving_wall_flux(idir, q_T_sf, qL, qR, rhs_vf)
+
+        integer, intent(in) :: idir
+        type(scalar_field), intent(in) :: q_T_sf
+        real(wp), dimension(idwbuff_alloc(1)%beg:, idwbuff_alloc(2)%beg:, idwbuff_alloc(3)%beg:, 1:), intent(in) :: qL, qR
+        type(scalar_field), dimension(sys_size), intent(inout) :: rhs_vf
+        real(wp), dimension(3) :: r, vb
+        real(wp) :: T_s, T_f, T_fl, T_lin, T_x, Tw, df_m, rt, inv_ds, ar, al
+        integer :: i, j, k, l, jn, kn, ln, side, ib_tmp, ib_id, xp, yp, zp, cb(3), cf(3), c2(3), dj, dk, dl, mode
+        character(len=8) :: envs
+        integer, save :: mwf_mode = -1
+
+        ! EXPERIMENT switch (temporary): MFC_IB_MWF = 0 off, 1 wall-anchored midpoint, 2 bounded gas-side extrapolation
+        if (mwf_mode < 0) then
+            mwf_mode = 2
+            call get_environment_variable("MFC_IB_MWF", envs, status=i)
+            if (i == 0) read (envs, *) mwf_mode
+            if (proc_rank == 0) print '(A,I0)', ' IB moving-wall face flux mode ', mwf_mode
+        end if
+        mode = mwf_mode
+        if (mode == 0) return
+
+        if (num_ibs == 0 .or. .not. moving_immersed_boundary_flag .or. .not. heat_conduction .or. chemistry) return
+        if (num_fluids /= 1 .or. hypo_nc_mode == hypo_nc_mode_dual_pass .or. amr_in_fine_advance) return
+        dj = merge(1, 0, idir == 1); dk = merge(1, 0, idir == 2); dl = merge(1, 0, idir == 3)
+
+        ! Face (j, k, l) lies between that cell and (jn, kn, ln); the fluid cell is local, the body cell may be a halo
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, j, k, l, jn, kn, ln, side, ib_tmp, ib_id, xp, yp, zp, cb, cf, r, vb, T_s, &
+                            & T_f, T_fl, T_lin, T_x, Tw, df_m, rt, inv_ds, ar, al, c2]', copyin='[dj, dk, dl, mode]')
+        do l = -dl, p
+            do k = -dk, n
+                do j = -dj, m
+                    jn = j + dj; kn = k + dk; ln = l + dl
+                    side = 0
+                    if (j >= 0 .and. k >= 0 .and. l >= 0 .and. ib_markers%sf(j, k, l) == 0 .and. ib_markers%sf(jn, kn, ln) /= 0) &
+                        & side = 1
+                    if (jn <= m .and. kn <= n .and. ln <= p .and. ib_markers%sf(j, k, l) /= 0 .and. ib_markers%sf(jn, kn, &
+                        & ln) == 0) side = -1
+                    if (side /= 0) then
+                        cf = [j, k, l]; cb = [jn, kn, ln]
+                        if (side == -1) then
+                            cf = [jn, kn, ln]; cb = [j, k, l]
+                        end if
+                        call s_decode_patch_periodicity(ib_markers%sf(cb(1), cb(2), cb(3)), ib_tmp, xp, yp, zp)
+                        call s_get_neighborhood_idx(ib_tmp, ib_id)
+                        if (ib_id > 0) then
+                            if (patch_ib(ib_id)%moving_ibm == 0 .or. .not. f_holds_twall(patch_ib(ib_id)%thermal_bc)) ib_id = 0
+                        end if
+                        if (ib_id > 0) then
+                            ! Wall velocity at the face, V + omega x r
+                            r(1) = merge(x_cb(j), x_cc(j), idir == 1) - (patch_ib(ib_id)%x_centroid + real(xp, &
+                              & wp)*(glb_bounds(1)%end - glb_bounds(1)%beg))
+                            r(2) = merge(y_cb(k), y_cc(k), idir == 2) - (patch_ib(ib_id)%y_centroid + real(yp, &
+                              & wp)*(glb_bounds(2)%end - glb_bounds(2)%beg))
+                            r(3) = 0._wp
+                            if (num_dims == 3) r(3) = merge(z_cb(l), z_cc(l), idir == 3) - (patch_ib(ib_id)%z_centroid + &
+                                & real(zp, wp)*(glb_bounds(3)%end - glb_bounds(3)%beg))
+                            call s_cross_product(patch_ib(ib_id)%angular_vel, r, vb)
+                            vb = vb + patch_ib(ib_id)%vel
+                            ! only where the wall advances into the fluid cell (-side*V_idir > 0)
+                            if (real(side, wp)*vb(idir) >= 0._wp) ib_id = 0
+                        end if
+                        if (ib_id > 0) then
+                            ! Body-side Riemann state: the solver's left state at a face is qR(c), its right state qL(c + e)
+                            if (side == -1) then
+                                ar = qR(j, k, l, eqn_idx%cont%beg); al = qR(j, k, l, eqn_idx%adv%beg)
+                                call s_phase_temperature(ar/max(al, sgm_eps), qR(j, k, l, eqn_idx%E), 1, T_s)
+                            else
+                                ar = qL(jn, kn, ln, eqn_idx%cont%beg); al = qL(jn, kn, ln, eqn_idx%adv%beg)
+                                call s_phase_temperature(ar/max(al, sgm_eps), qL(jn, kn, ln, eqn_idx%E), 1, T_s)
+                            end if
+                            Tw = patch_ib(ib_id)%Twall
+                            T_fl = q_T_sf%sf(cf(1), cf(2), cf(3))
+                            ! The face sits halfway between the conduction ghost and the fluid centre, on the wall's profile
+                            T_lin = 0.5_wp*(q_T_sf%sf(cb(1), cb(2), cb(3)) + T_fl)
+                            T_lin = min(max(T_lin, min(Tw, T_fl)), max(Tw, T_fl))
+                            T_f = T_lin
+                            if (mode == 2) then
+                                ! the gas side's own extrapolation to the face, no colder than the wall's line: without a
+                                ! resolved layer (uniform gas) it gives the cell's temperature and the correction vanishes
+                                c2 = 2*cf - cb
+                                T_x = T_fl
+                                if (ib_markers%sf(c2(1), c2(2), c2(3)) == 0) T_x = 1.5_wp*T_fl - 0.5_wp*q_T_sf%sf(c2(1), c2(2), c2(3))
+                                T_f = min(max(T_x, min(T_lin, T_fl)), max(T_lin, T_fl))
+                            end if
+                            rt = min(max(T_s/max(T_f, sgm_eps), 0.2_wp), 5._wp) - 1._wp
+                            ! The gas the advancing wall pushes through the face, rho_s V_idir, at the face temperature
+                            df_m = rt*ar*vb(idir)
+                            if (idir == 1) inv_ds = 1._wp/dx(cf(1))
+                            if (idir == 2) inv_ds = 1._wp/dy(cf(2))
+                            if (idir == 3) inv_ds = 1._wp/dz(cf(3))
+                            ! The fluid cell gains the face flux on its left face (side -1) and loses it on its right (side 1)
+                            inv_ds = -real(side, wp)*inv_ds
+                            flux_rsx_vf(j, k, l, eqn_idx%cont%beg) = flux_rsx_vf(j, k, l, eqn_idx%cont%beg) + df_m
+                            rhs_vf(eqn_idx%cont%beg)%sf(cf(1), cf(2), cf(3)) = rhs_vf(eqn_idx%cont%beg)%sf(cf(1), cf(2), &
+                                   & cf(3)) + inv_ds*df_m
+                            do i = 1, num_dims
+                                flux_rsx_vf(j, k, l, eqn_idx%mom%beg + i - 1) = flux_rsx_vf(j, k, l, &
+                                            & eqn_idx%mom%beg + i - 1) + df_m*vb(i)
+                                rhs_vf(eqn_idx%mom%beg + i - 1)%sf(cf(1), cf(2), cf(3)) = rhs_vf(eqn_idx%mom%beg + i - 1)%sf(cf(1), &
+                                       & cf(2), cf(3)) + inv_ds*df_m*vb(i)
+                            end do
+                            flux_rsx_vf(j, k, l, eqn_idx%E) = flux_rsx_vf(j, k, l, eqn_idx%E) + 0.5_wp*df_m*dot_product(vb, vb)
+                            rhs_vf(eqn_idx%E)%sf(cf(1), cf(2), cf(3)) = rhs_vf(eqn_idx%E)%sf(cf(1), cf(2), &
+                                   & cf(3)) + inv_ds*0.5_wp*df_m*dot_product(vb, vb)
+                        end if
+                    end if
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_ibm_moving_wall_flux
 
     !> Set each IB's force and torque: the fluid's share from the face fluxes of the last RHS evaluation
     !! (s_accumulate_ib_face_fluxes), plus collisions and body forces

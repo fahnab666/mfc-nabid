@@ -775,6 +775,7 @@ contains
                     call s_reconstruct_riemann_states(id)
 
                     call s_compute_directional_rhs(id, rhs_vf, .false.)
+                    if (ib) call s_ibm_moving_wall_flux(id, q_T_sf, qL_rsx_vf, qR_rsx_vf, rhs_vf)
 
                     ! RHS additions for hypoelasticity
                     if (hypo_nc_mode == hypo_nc_mode_finite_diff) then
