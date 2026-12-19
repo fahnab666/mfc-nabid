@@ -1666,8 +1666,7 @@ class CaseValidator:
             "jwl_matrix_tol needs a JWL fluid and relax = T with relax_model = 5 or 7",
         )
         self.prohibit(
-            (jwl_pt_diagnostics or jwl_pt_restore)
-            and not (has_jwl_fluid and self.get("relax", "F") == "T" and self.get("relax_model") in (5, 7)),
+            (jwl_pt_diagnostics or jwl_pt_restore) and not (has_jwl_fluid and self.get("relax", "F") == "T" and self.get("relax_model") in (5, 7)),
             "jwl_pt_diagnostics and jwl_pt_restore need a JWL fluid and relax = T with relax_model = 5 or 7",
         )
         self.prohibit(

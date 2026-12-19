@@ -41,9 +41,8 @@ module m_phase_change
 
     !> Rank-local JWL PT cost: mixed-cell solves, their Newton updates, the largest count, and wall time of the relaxation loop.
     real(wp) :: pt_solves = 0._wp, pt_updates = 0._wp, pt_update_max = 0._wp, pt_seconds = 0._wp, pt_cells = 0._wp, &
-         & pt_cold_mix = 0._wp, pt_hot_mix = 0._wp, pt_hot_rej = 0._wp, &
-         & pt_above_root = 0._wp, pt_restored = 0._wp, pt_changed = 0._wp, &
-         & pt_sound_count = 0._wp, pt_sound_sum = 0._wp, pt_sound_min = huge(1._wp), pt_sound_max = 0._wp
+         & pt_cold_mix = 0._wp, pt_hot_mix = 0._wp, pt_hot_rej = 0._wp, pt_above_root = 0._wp, pt_restored = 0._wp, &
+         & pt_changed = 0._wp, pt_sound_count = 0._wp, pt_sound_sum = 0._wp, pt_sound_min = huge(1._wp), pt_sound_max = 0._wp
 
 contains
 
@@ -108,10 +107,9 @@ contains
         mask_ib = present(ib_markers)
         call system_clock(clock0, rate)
         $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, yj, snd_ratio, i, nit, &
-                            & converged, solid_cell, hot_rej, above_root, restored, changed, ratio_ok]', &
-                            & firstprivate='[mask_ib, do_diag]', reduction='[[failures], [solves, updates, cold_mix, hot_mix, &
-                            & hot_rej_cnt, above_cnt, rest_cnt, chg_cnt, snd_cnt, snd_sum], [update_max, snd_max], [snd_min]]', &
-                            & reductionOp='[+, +, MAX, MIN]')
+                            & converged, solid_cell, hot_rej, above_root, restored, changed, ratio_ok]', firstprivate='[mask_ib, &
+                            & do_diag]', reduction='[[failures], [solves, updates, cold_mix, hot_mix, hot_rej_cnt, above_cnt, &
+                            & rest_cnt, chg_cnt, snd_cnt, snd_sum], [update_max, snd_max], [snd_min]]', reductionOp='[+, +, MAX, MIN]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
