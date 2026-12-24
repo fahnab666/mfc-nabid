@@ -1206,33 +1206,7 @@ contains
 
     end subroutine s_fast_pt
 
-    !> Fast residual-only evaluation (no dpc, tp, gp, df) for the volume-fraction gate.
-    subroutine s_pt_residual_val(aj, aa, mj, ma, rhoe, mat, temp, f, bm)
-
-        $:GPU_ROUTINE(parallelism='[seq]')
-
-        real(wp), intent(in)                :: aj, aa, mj, ma, rhoe
-        type(jwl_pt_parameters), intent(in) :: mat
-        real(wp), intent(out)               :: temp, f, bm
-        real(wp)                            :: cm, re, rj, ec, pc, dpc, ua, cva, rg, drg
-
-        re = rhoe - mj*mat%qv_j - ma*mat%qv_a
-        rj = mj/aj
-        call s_pt_curve(rj, mat, ec, pc, dpc)
-        if (mat%air /= 0) then
-            temp = f_pt_air_temperature(mj*mat%cv_j, ma, re - mj*ec)
-            call s_pt_air(temp, ua, cva, rg, drg)
-            bm = ma*rg
-        else
-            rg = mat%gamma_a*mat%cv_a
-            cm = mj*mat%cv_j + ma*mat%cv_a; bm = ma*rg
-            temp = (re - mj*ec - mat%pi_a*aa)/cm
-        end if
-        f = aa*((pc + mat%pi_a)/temp + mj*mat%omega*mat%cv_j/aj) - bm
-
-    end subroutine s_pt_residual_val
-
-    !> Fast PT relaxation for flow callers that only need (aj, aa, ok, nit): skips pres, temp, c2 and uses residual-only gate.
+    !> Fast PT relaxation for flow callers that only need (aj, aa, ok, nit): skips pres, temp and c2.
     subroutine s_fast_pt_relax(mj, ma, rhoe, alpha_guess, start, mat, aj, aa, ok, nit, hot_rej, tol_in, used_scan)
 
         $:GPU_ROUTINE(parallelism='[seq]')
@@ -1276,11 +1250,10 @@ contains
         n = 0; ns = 0; trial = .false.; have_u = .false.; su0 = 0._wp; tu0 = 0._wp; fu0 = 0._wp; dfu0 = 0._wp; sl0 = 1._wp
         if (start == pt_rule_default .and. alpha_guess > epsilon(1._wp) .and. alpha_guess < 1._wp - epsilon(1._wp)) then
             aj = alpha_guess; aa = 1._wp - alpha_guess
-            call s_pt_residual_val(aj, aa, mj, ma, rhoe, mat, temp, f, bm)
+            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
             if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. abs(f) <= tol*bm) then
                 ok = .true.; return
             end if
-            call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
             if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. ieee_is_finite(df)) then
                 if (f >= -tol*bm) then
                     trial = .true.
@@ -1311,11 +1284,10 @@ contains
             if (rule == pt_rule_default) rule = pt_rule_cw
             call s_pt_rule_fraction(rule, mj, ma, rhoe, mat, aj, aa, have)
             if (have) then
-                call s_pt_residual_val(aj, aa, mj, ma, rhoe, mat, temp, f, bm)
+                call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
                 if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. abs(f) <= tol*bm) then
                     ok = .true.; return
                 end if
-                call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
                 if (temp > 0._wp .and. ieee_is_finite(temp) .and. ieee_is_finite(f) .and. ieee_is_finite(df)) then
                     if (f >= -tol*bm) then
                         trial = .true.
