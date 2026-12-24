@@ -274,8 +274,11 @@ contains
         min_dist = side_dists(1)
         idx = 1
 
+        ! A ghost cell at a corner is equidistant from two faces. Treat distances within a tolerance as equal and
+        ! keep the later face (y faces over x faces), so the choice does not depend on how cell centres round,
+        ! which changes with the MPI decomposition.
         do k = 2, 4
-            if (abs(side_dists(k)) < abs(min_dist)) then
+            if (abs(side_dists(k)) <= abs(min_dist) + 1.e-9_wp*max(length_x, length_y)) then
                 idx = k
                 min_dist = side_dists(idx)
             end if

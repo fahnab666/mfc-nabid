@@ -14,13 +14,14 @@ module m_jwl_pt
 
     private
     public :: jwl_pt_parameters, s_jwl_pt_equilibrium, s_jwl_pt_equilibrium_matrix, s_pt_cw_guess, s_jwl_wall_density, &
-        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law, s_fast_pt, s_fast_pt_relax, s_pt_diag_eval
+        & s_pt_rule_fraction, s_pt_closed_form, s_pt_assigned_state, s_pt_law, s_fast_pt, s_fast_pt_relax, s_pt_diag_eval, &
+        & s_pt_closed_form_wall_density
 
     !> Volume-fraction rules (jwl_pt_start): the Fast PT start, or with jwl_pt_rule the closure itself.
     integer, parameter, public :: pt_rule_default = 0, pt_rule_cw = 1, pt_rule_cws = 2, pt_rule_tsg_rho = 3, pt_rule_tsg_cw = 4, &
         & pt_rule_tsg_cws = 5, pt_rule_ed = 6, pt_rule_sg = 7
     !> Closed forms with their own (p, T) (s_pt_closed_form): composition weighted, equal density, additive (Dalton).
-    integer, parameter, public :: pt_law_cw = 1, pt_law_ed = 2, pt_law_additive = 3
+    integer, parameter, public :: pt_law_cw = 1, pt_law_ed = 2, pt_law_additive = 3, pt_law_cws = 4
 
     !> Constituent data in the same energy and temperature convention as m_eos. air = 1 replaces the ideal ambient by the
     !! equilibrium air below, with pi_a = 0, cv_a = air_cvl and gamma_a = air_ru/(air_ml air_cvl), its values under 300 K.
@@ -246,7 +247,8 @@ contains
 
     !> One law p = ob (re - ecv) + pcw - (1 + ob) spi of a closed form, with T = (re - ecv - spi)/cm and dpi the density derivative
     !! of its stiffness term at fixed composition. CW takes the cold terms at rho weighted by the heat-capacity share w, equal
-    !! density weights them by Y, and the additive rule takes them at the partial density m_j.
+    !! density weights them by Y, and the additive rule takes them at the partial density m_j. CWS is CW with spi = pi s at the
+    !! relaxed ambient fraction s, which the caller sets.
     subroutine s_pt_law(law, mj, ma, mat, cm, ob, ecv, pcw, spi, dpi)
 
         $:GPU_ROUTINE(parallelism='[seq]')
@@ -261,7 +263,7 @@ contains
         cm = mj*mat%cv_j + ma*mat%cv_a
         ob = (mj*mat%omega*mat%cv_j + ma*mat%gamma_a*mat%cv_a)/cm
         select case (law)
-        case (pt_law_cw)
+        case (pt_law_cw, pt_law_cws)
             weight = mj*mat%cv_j/cm; wp_cold = weight; rc = rho; k = 1._wp; spi = (1._wp - weight)*mat%pi_a
         case (pt_law_ed)
             weight = mj/rho; wp_cold = weight; rc = rho; k = 1._wp; spi = (ma/rho)*mat%pi_a
@@ -1231,7 +1233,7 @@ contains
     end subroutine s_pt_residual_val
 
     !> Fast PT relaxation for flow callers that only need (aj, aa, ok, nit): skips pres, temp, c2 and uses residual-only gate.
-    subroutine s_fast_pt_relax(mj, ma, rhoe, alpha_guess, start, mat, aj, aa, ok, nit, hot_rej, tol_in)
+    subroutine s_fast_pt_relax(mj, ma, rhoe, alpha_guess, start, mat, aj, aa, ok, nit, hot_rej, tol_in, used_scan)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -1242,6 +1244,7 @@ contains
         logical, intent(out)                :: ok, hot_rej
         integer, intent(out)                :: nit
         real(wp), intent(in), optional      :: tol_in
+        logical, intent(out), optional      :: used_scan
         real(wp)                            :: tol, temp, tp, f, df, bm, d, q, th, phi, phi_prev, phi_best, aj_best, aa_best
         real(wp)                            :: aj2, aa2, t2, tp2, f2, df2, bm2, re, ec, pc, dpc, su0, tu0, fu0, dfu0, sl0
         real(wp)                            :: temp_best
@@ -1249,6 +1252,7 @@ contains
         integer                             :: rule, n, ns
 
         nit = 0; hot_rej = .false.
+        if (present(used_scan)) used_scan = .false.
         if (.not. (mj >= 0._wp .and. ma >= 0._wp .and. mj + ma > 0._wp .and. ieee_is_finite(rhoe))) then
             aj = 0._wp; aa = 0._wp; ok = .false.; return
         end if
@@ -1300,6 +1304,7 @@ contains
             else if (temp <= 0._wp) then
                 sl0 = min(sl0, aa)
             end if
+            if (.not. trial) hot_rej = .true.
         end if
         if (.not. trial) then
             rule = f_pt_start(start, mat)
@@ -1340,6 +1345,7 @@ contains
         end if
         if (.not. trial) then
             call s_fast_pt_start(mj, ma, rhoe, mat, have_u, su0, tu0, fu0, dfu0, sl0, aj, aa, ns, have)
+            if (present(used_scan)) used_scan = (ns > 0)
             nit = ns
             if (.not. have) return
             call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
@@ -1540,7 +1546,8 @@ contains
 
     !> Optional post-solve diagnostics: detect F < 0 (above-root) return, optionally apply one admissible below-root Newton step,
     !! and measure the mixed-cell sound-speed ratio c_HLLC / c_PT for constant-caloric mixtures.
-    subroutine s_pt_diag_eval(mj, ma, rhoe, mat, aj, aa, restore, above_root, restored, changed, ratio, ratio_ok)
+    subroutine s_pt_diag_eval(mj, ma, rhoe, mat, aj, aa, restore, above_root, restored, changed, ratio, ratio_ok, pres_pr_out, &
+                              & pres_pr_ok)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -1550,11 +1557,15 @@ contains
         logical, intent(in)                 :: restore
         logical, intent(out)                :: above_root, restored, changed, ratio_ok
         real(wp), intent(out)               :: ratio
+        real(wp), intent(out), optional     :: pres_pr_out
+        logical, intent(out), optional      :: pres_pr_ok
         real(wp)                            :: temp, tp, f, df, bm, d, aj2, aa2, t2, tp2, f2, df2, bm2
         real(wp)                            :: rho, rj, ra, ec, pc, dpc, pres, c2_pt, kj, ka, c2_hllc
         logical                             :: ok_pt
 
         above_root = .false.; restored = .false.; changed = .false.; ratio = 0._wp; ratio_ok = .false.
+        if (present(pres_pr_out)) pres_pr_out = 0._wp
+        if (present(pres_pr_ok)) pres_pr_ok = .false.
         if (.not. (mj > 0._wp .and. ma > 0._wp .and. aj > 0._wp .and. aa > 0._wp)) return
         call s_pt_residual(aj, aa, mj, ma, rhoe, mat, temp, tp, f, df, bm)
         above_root = (temp > 0._wp .and. ieee_is_finite(f) .and. f < 0._wp)
@@ -1573,6 +1584,10 @@ contains
         if (mat%air /= 0 .or. .not. (temp > 0._wp .and. ieee_is_finite(temp))) return
         rho = mj + ma; rj = mj/aj; ra = ma/aa
         call s_pt_curve(rj, mat, ec, pc, dpc)
+        if (present(pres_pr_out)) then
+            pres_pr_out = pc + mat%omega*rj*mat%cv_j*temp
+            if (present(pres_pr_ok)) pres_pr_ok = ieee_is_finite(pres_pr_out)
+        end if
         pres = mat%gamma_a*ra*mat%cv_a*temp - mat%pi_a
         if (.not. (ieee_is_finite(pres) .and. pres + mat%pi_a > 0._wp)) return
         call s_pt_sound(mj, ma, aj, aa, pres, temp, mat, c2_pt, ok_pt)
@@ -1586,5 +1601,48 @@ contains
         end if
 
     end subroutine s_pt_diag_eval
+
+    !> Isothermal density scaling factor for a closed-form JWL mixture closure (pt_law_*) at a slip IBM ghost point. Keeps Y_GP =
+    !! Y_IP and solves p_law(scale*mj_ip, scale*ma_ip, T_ip) = pres_gp. When pres_gp == pres_ip, returns 1.
+    subroutine s_pt_closed_form_wall_density(law, mj_ip, ma_ip, sa_ip, pres_ip, pres_gp, mat, scale_gp, ok)
+
+        $:GPU_ROUTINE(parallelism='[seq]')
+
+        integer, intent(in)                 :: law
+        real(wp), intent(in)                :: mj_ip, ma_ip, sa_ip, pres_ip, pres_gp
+        type(jwl_pt_parameters), intent(in) :: mat
+        real(wp), intent(out)               :: scale_gp
+        logical, intent(out)                :: ok
+        real(wp)                            :: cm, ob, ecv, pcw, spi, dpi, temp_ip, lo, hi, mid, f_mid
+        integer                             :: iter
+
+        scale_gp = 1._wp; ok = .true.
+        if (abs(pres_gp - pres_ip) <= 1.e-14_wp*max(abs(pres_ip), 1._wp)) return
+        ok = .false.
+        if (.not. (mj_ip >= 0._wp .and. ma_ip >= 0._wp .and. mj_ip + ma_ip > 0._wp)) return
+        call s_pt_law(law, mj_ip, ma_ip, mat, cm, ob, ecv, pcw, spi, dpi)
+        if (law == pt_law_cws) spi = sa_ip*mat%pi_a
+        if (.not. (cm > 0._wp .and. ob > 0._wp)) return
+        temp_ip = (pres_ip - pcw + spi)/(ob*cm)
+        if (.not. (temp_ip > 0._wp .and. ieee_is_finite(temp_ip))) return
+        lo = 1.e-4_wp; hi = 1.e2_wp
+        do iter = 1, 80
+            mid = sqrt(lo*hi)
+            call s_pt_law(law, mid*mj_ip, mid*ma_ip, mat, cm, ob, ecv, pcw, spi, dpi)
+            if (law == pt_law_cws) spi = sa_ip*mat%pi_a
+            f_mid = ob*cm*temp_ip + pcw - spi - pres_gp
+            if (abs(f_mid) <= 1.e-10_wp*max(abs(pres_gp), 1._wp)) then
+                scale_gp = mid; ok = .true.; return
+            end if
+            if (f_mid > 0._wp) then
+                hi = mid
+            else
+                lo = mid
+            end if
+        end do
+        scale_gp = sqrt(lo*hi)
+        ok = ieee_is_finite(scale_gp) .and. scale_gp > 0._wp
+
+    end subroutine s_pt_closed_form_wall_density
 
 end module m_jwl_pt

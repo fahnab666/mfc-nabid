@@ -304,7 +304,7 @@ CONSTRAINTS = {
         "choices": [0, 1, 2, 3, 4, 5, 6, 7],
         "value_labels": {0: "default (CW gate, carried split)", 1: "CW", 2: "CWS", 3: "TSG(rho)", 4: "TSG(CW)", 5: "TSG(CWS)", 6: "equal density", 7: "stiffened-gas start (alpha_0 in an ideal gas)"},
     },
-    "jwl_closure": {"choices": [0, 1, 2, 3], "value_labels": {0: "off (per-phase law, PT if relax)", 1: "CW", 2: "equal density", 3: "additive (Dalton)"}},
+    "jwl_closure": {"choices": [0, 1, 2, 3, 4], "value_labels": {0: "off (per-phase law, PT if relax)", 1: "CW", 2: "equal density", 3: "additive (Dalton)", 4: "CWS (split relaxed each step)"}},
     # Reconstruction
     "weno_order": {
         "choices": [0, 1, 3, 5, 7],

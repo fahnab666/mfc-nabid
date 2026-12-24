@@ -65,7 +65,7 @@ module m_ibm
     use m_phase_timing, only: s_mem_note, MEM_IB, MEM_IBMK
     use m_patch_geometries
     use m_collisions
-    use m_jwl_pt, only: jwl_pt_parameters, s_jwl_wall_density
+    use m_jwl_pt, only: jwl_pt_parameters, s_jwl_wall_density, s_pt_closed_form_wall_density
     use m_ib_wall_column
     use m_riemann_state, only: flux_rs_vf, flux_src_rs_vf, flux_hatR_rs_vf
     use m_thermochem, only: num_species, gas_constant, molecular_weights, get_mixture_molecular_weight, get_mixture_energy_mass, &
@@ -782,7 +782,7 @@ contains
             real(wp), dimension(nb*nnode)   :: presb_IP, massv_IP
         #:endif
         real(wp), dimension(${NUM_SPECIES}$) :: Ys_IP, Ys_g, Ys_s, W_species
-        real(wp) :: alpha_q, alpha_rho_q, e_q, rho_IP_q, rho_GP_q
+        real(wp) :: alpha_q, alpha_rho_q, e_q, rho_IP_q, rho_GP_q, scale_gp
         logical :: density_ok
         type(jwl_pt_parameters) :: mat
         real(wp) :: T_IP, mw_IP, e_IP  !< Image-point temperature, mixture MW, and mass-specific internal energy (chemistry)
@@ -1046,31 +1046,44 @@ contains
                     ! Not at a blowing ghost point: the isentrope and enthalpy it holds assume an impermeable wall
                     use_ccst = ib_slip_ccst .and. gp%slip .and. .not. (patch_ib(patch_id)%v_blow > 0._wp .and. f_in_inj_port(gp, &
                         & patch_id, radial_vector))
-                    $:GPU_LOOP(parallelism='[seq]')
-                    do q = 1, num_fluids
-                        p_ratio = (pres_GP + isentrope_B(q))/(pres_IP + isentrope_B(q))
-                        ! An injected fluid keeps its prescribed density
-                        if (inj_gp .and. patch_ib(patch_id)%inj_fluid > 0) p_ratio = 1._wp
-                        alpha_rho_GP(q) = alpha_rho_IP(q)*p_ratio
-                        ! A JWL phase does not carry the pressure ratio at one temperature: its ghost density is the isothermal
-                        ! inverse of its own EOS where that has a root, else the ratio above (a cold trace phase has none)
-                        if (eoss(q) == eos_jwl .and. alpha_IP(q) > 0._wp .and. alpha_rho_IP(q) > 0._wp) then
-                            mat%a = eos_coeffs(q)%a; mat%b = eos_coeffs(q)%b
-                            mat%r1 = eos_coeffs(q)%r1; mat%r2 = eos_coeffs(q)%r2
-                            mat%omega = eos_coeffs(q)%gruneisen0; mat%rho0 = eos_coeffs(q)%rho0
-                            mat%t0 = eos_coeffs(q)%t0; mat%cv_j = cvs(q)
-                            rho_IP_q = alpha_rho_IP(q)/alpha_IP(q)
-                            call s_jwl_wall_density(rho_IP_q, pres_IP, pres_GP, mat, rho_GP_q, density_ok)
-                            if (density_ok) alpha_rho_GP(q) = alpha_IP(q)*rho_GP_q
-                        end if
-                        ! Slip wall, ib_slip_ccst: the ghost density follows the isentrope instead; a non-positive p + B (a gap
-                        ! closing towards vacuum) keeps the pressure scaling and the copied tangential speed
-                        if (use_ccst .and. p_ratio > 0._wp) then
-                            alpha_rho_GP(q) = alpha_rho_IP(q)*p_ratio**(1._wp/isentrope_n(q))
-                        else
-                            use_ccst = .false.
-                        end if
-                    end do
+                    if (jwl_closure > 0) then
+                        scale_gp = 1._wp
+                        call s_pt_closed_form_wall_density(jwl_closure, max(alpha_rho_IP(jwl_mix_j), 0._wp), &
+                                                           & max(alpha_rho_IP(jwl_mix_a), 0._wp), min(max(alpha_IP(jwl_mix_a), &
+                                                           & 0._wp), 1._wp), pres_IP, pres_GP, jwl_mix_material, scale_gp, &
+                                                           & density_ok)
+                        if (.not. density_ok) scale_gp = 1._wp
+                        $:GPU_LOOP(parallelism='[seq]')
+                        do q = 1, num_fluids
+                            alpha_rho_GP(q) = alpha_rho_IP(q)*scale_gp
+                        end do
+                    else
+                        $:GPU_LOOP(parallelism='[seq]')
+                        do q = 1, num_fluids
+                            p_ratio = (pres_GP + isentrope_B(q))/(pres_IP + isentrope_B(q))
+                            ! An injected fluid keeps its prescribed density
+                            if (inj_gp .and. patch_ib(patch_id)%inj_fluid > 0) p_ratio = 1._wp
+                            alpha_rho_GP(q) = alpha_rho_IP(q)*p_ratio
+                            ! A JWL phase does not carry the pressure ratio at one temperature: its ghost density is the isothermal
+                            ! inverse of its own EOS where that has a root, else the ratio above (a cold trace phase has none)
+                            if (eoss(q) == eos_jwl .and. alpha_IP(q) > 0._wp .and. alpha_rho_IP(q) > 0._wp) then
+                                mat%a = eos_coeffs(q)%a; mat%b = eos_coeffs(q)%b
+                                mat%r1 = eos_coeffs(q)%r1; mat%r2 = eos_coeffs(q)%r2
+                                mat%omega = eos_coeffs(q)%gruneisen0; mat%rho0 = eos_coeffs(q)%rho0
+                                mat%t0 = eos_coeffs(q)%t0; mat%cv_j = cvs(q)
+                                rho_IP_q = alpha_rho_IP(q)/alpha_IP(q)
+                                call s_jwl_wall_density(rho_IP_q, pres_IP, pres_GP, mat, rho_GP_q, density_ok)
+                                if (density_ok) alpha_rho_GP(q) = alpha_IP(q)*rho_GP_q
+                            end if
+                            ! Slip wall, ib_slip_ccst: the ghost density follows the isentrope instead; a non-positive p + B (a gap
+                            ! closing towards vacuum) keeps the pressure scaling and the copied tangential speed
+                            if (use_ccst .and. p_ratio > 0._wp) then
+                                alpha_rho_GP(q) = alpha_rho_IP(q)*p_ratio**(1._wp/isentrope_n(q))
+                            else
+                                use_ccst = .false.
+                            end if
+                        end do
+                    end if
                     call s_compute_mixture_coefficients(alpha_rho_GP, alpha_IP, rho, gamma, pi_inf, qv_K)
                     if (use_ccst) dh_ccst = h_IP - ((gamma + 1._wp)*pres_GP + pi_inf + qv_K)/rho
                 end if

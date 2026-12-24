@@ -678,12 +678,13 @@ contains
                 pi_inf_K = pi_inf_K + alpha_K(i)*pi_inf_i
                 qv_K = qv_K + alpha_rho_K(i)*qvs(i)
             end do
-            ! Closed-form closure: one law in (rho, Y, e) for the cell, p = ob (rho e - ecv) + pcw - (1 + ob) spi; the volume
-            ! fractions are not used.
+            ! Closed-form closure: one law in (rho, Y, e) for the cell, p = ob (rho e - ecv) + pcw - (1 + ob) spi. Only CWS (law 4)
+            ! reads a volume fraction: spi = pi s at the ambient fraction s that the relaxation sets to the CWS split each step.
             if (any_state_dependent_eos .and. jwl_closure > 0) then
                 mj = max(alpha_rho_K(jwl_mix_j), 0._wp); ma = max(alpha_rho_K(jwl_mix_a), 0._wp)
                 if (mj + ma > 0._wp) then
                     call s_pt_law(jwl_closure, mj, ma, jwl_mix_material, cm, ob, ecv, pcw, spi, dpi_i)
+                    if (jwl_closure == 4) spi = min(max(alpha_K(jwl_mix_a), 0._wp), 1._wp)*jwl_mix_material%pi_a
                     gamma_K = 1._wp/ob
                     pi_inf_K = ecv - (pcw - (1._wp + ob)*spi)/ob
                 end if

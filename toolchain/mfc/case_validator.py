@@ -1675,8 +1675,18 @@ class CaseValidator:
         )
         if jwl_closure != 0:
             self.prohibit(not has_jwl_fluid or num_fluids != 2 or self.get("model_eqns") != 2, "jwl_closure needs two fluids, one JWL, and model_eqns = 2")
-            self.prohibit(self.get("relax", "F") == "T", "jwl_closure replaces PT relaxation: set relax = F")
-            self.prohibit(self.get("ib", "F") == "T", "jwl_closure is not yet wired into the IBM ghost state")
+            if jwl_closure == 4:
+                # CWS: the relaxation imposes the CWS split once per step (Fast PT from the CWS start, no update), and the law reads it
+                self.prohibit(
+                    self.get("relax", "F") != "T" or self.get("relax_model") != 5 or jwl_pt_start != 2 or jwl_pt_tol < 1.0e50,
+                    "jwl_closure = 4 (CWS) needs relax = T, relax_model = 5, jwl_pt_start = 2 and jwl_pt_tol >= 1e50",
+                )
+            else:
+                self.prohibit(self.get("relax", "F") == "T", "jwl_closure replaces PT relaxation: set relax = F")
+            if self.get("ib", "F") == "T":
+                num_ibs = self.get("num_ibs", 0) or 0
+                non_static_slip = any(self.get(f"patch_ib({k})%slip", "F") != "T" or (self.get(f"patch_ib({k})%moving_ibm", 0) or 0) != 0 for k in range(1, num_ibs + 1))
+                self.prohibit(non_static_slip, "jwl_closure with IBM currently supports only static slip walls (slip = T, moving_ibm = 0)")
             self.prohibit(self.get("heat_conduction", "F") == "T", "jwl_closure does not support heat conduction")
             for d in ("x", "y", "z"):
                 for side in ("beg", "end"):

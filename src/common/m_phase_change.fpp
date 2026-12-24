@@ -42,7 +42,17 @@ module m_phase_change
     !> Rank-local JWL PT cost: mixed-cell solves, their Newton updates, the largest count, and wall time of the relaxation loop.
     real(wp) :: pt_solves = 0._wp, pt_updates = 0._wp, pt_update_max = 0._wp, pt_seconds = 0._wp, pt_cells = 0._wp, &
          & pt_cold_mix = 0._wp, pt_hot_mix = 0._wp, pt_hot_rej = 0._wp, pt_above_root = 0._wp, pt_restored = 0._wp, &
-         & pt_changed = 0._wp, pt_sound_count = 0._wp, pt_sound_sum = 0._wp, pt_sound_min = huge(1._wp), pt_sound_max = 0._wp
+         & pt_changed = 0._wp, pt_sound_count = 0._wp, pt_sound_sum = 0._wp, pt_sound_min = huge(1._wp), pt_sound_max = 0._wp, &
+         & pt_band_cold = 0._wp, pt_band_hot = 0._wp, pt_scan_fb = 0._wp, pt_min_p_1e6 = huge(1._wp), pt_min_p_001 = huge(1._wp), &
+         & pt_diag_seconds = 0._wp, pt_enter_001 = 0._wp, pt_above_001 = 0._wp, pt_rest_001 = 0._wp, pt_snd_max_001 = 0._wp, &
+         & pt_snd_max_1e6 = 0._wp, pt_pure = 0._wp
+    !> Below this mass fraction of either fluid a cell with no equilibrium takes the pure limit of the fluid present (Sec. 2.10).
+    real(wp), parameter                     :: pt_pure_y = 1.e-8_wp, pt_pure_alpha = 1.e-8_wp
+    real(wp), allocatable, dimension(:,:,:) :: pt_y_prev
+    real(wp), dimension(6)                  :: pt_fail
+    $:GPU_DECLARE(create='[pt_fail, pt_y_prev]')
+    integer :: pt_call_unit = 0, pt_call_idx = 0
+    integer :: pt_ym = -1, pt_yn = -1, pt_yp = -1
 
 contains
 
@@ -80,6 +90,15 @@ contains
         call s_jwl_pt_material(pt_jwl, pt_ambient, pt_material)
         @:PROHIBIT(pt_material%pi_a < 0._wp, 'JWL PT relaxation requires nonnegative ambient stiffness.')
         $:GPU_UPDATE(device='[pt_jwl, pt_ambient, pt_material]')
+        if (jwl_pt_diagnostics) then
+            if (allocated(pt_y_prev)) then
+                @:DEALLOCATE(pt_y_prev)
+            end if
+            @:ALLOCATE(pt_y_prev(0:m, 0:n, 0:p))
+            pt_y_prev = -1._wp
+            $:GPU_UPDATE(device='[pt_y_prev]')
+            pt_ym = m; pt_yn = n; pt_yp = p
+        end if
 
     end subroutine s_initialize_phasechange_module
 
@@ -91,25 +110,37 @@ contains
         type(integer_field), optional, intent(in)              :: ib_markers
         real(wp)                                               :: mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess
         real(wp)                                               :: solves, updates, update_max, cold_mix, hot_mix, hot_rej_cnt, yj
+        real(wp)                                               :: band_cold, band_hot, scan_fb_cnt, min_p_1e6, min_p_001, pres_pr
+        real(wp)                                               :: enter_001, above_001, rest_001, snd_max_001, snd_max_1e6, yprev
         real(wp)                                               :: above_cnt, rest_cnt, chg_cnt, snd_cnt, snd_sum, snd_min, snd_max
         real(wp)                                               :: snd_ratio
-        integer                                                :: j, k, l, i, failures, nit
-        integer(kind=8)                                        :: clock0, clock1, rate
-        logical                                                :: converged, mask_ib, solid_cell, hot_rej
-        logical                                                :: do_diag, above_root, restored, changed, ratio_ok
+        real(wp)                                               :: g_sum(14), g_max(4), g_min(2)
+        integer                                                :: j, k, l, i, failures, nit, fail_at, pure_cnt
+        integer(kind=8)                                        :: clock0, clock1, clock2, rate
+        logical                                                :: converged, mask_ib, solid_cell, hot_rej, used_scan
+        logical                                                :: do_diag, split_diag, do_yprev
+        logical                                                :: above_root, restored, changed, ratio_ok, pres_ok
 
-        failures = 0
+        failures = 0; fail_at = 0; pure_cnt = 0
         solves = 0._wp; updates = 0._wp; update_max = 0._wp
         cold_mix = 0._wp; hot_mix = 0._wp; hot_rej_cnt = 0._wp
+        band_cold = 0._wp; band_hot = 0._wp; scan_fb_cnt = 0._wp; enter_001 = 0._wp
+        above_001 = 0._wp; rest_001 = 0._wp; snd_max_001 = 0._wp; snd_max_1e6 = 0._wp
+        min_p_1e6 = huge(1._wp); min_p_001 = huge(1._wp)
         above_cnt = 0._wp; rest_cnt = 0._wp; chg_cnt = 0._wp
         snd_cnt = 0._wp; snd_sum = 0._wp; snd_min = huge(1._wp); snd_max = 0._wp
         do_diag = (jwl_pt_diagnostics .or. jwl_pt_restore)
+        split_diag = (jwl_pt_diagnostics .and. .not. jwl_pt_restore)
+        do_yprev = allocated(pt_y_prev) .and. m == pt_ym .and. n == pt_yn .and. p == pt_yp
         mask_ib = present(ib_markers)
         call system_clock(clock0, rate)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, yj, snd_ratio, i, nit, &
-                            & converged, solid_cell, hot_rej, above_root, restored, changed, ratio_ok]', firstprivate='[mask_ib, &
-                            & do_diag]', reduction='[[failures], [solves, updates, cold_mix, hot_mix, hot_rej_cnt, above_cnt, &
-                            & rest_cnt, chg_cnt, snd_cnt, snd_sum], [update_max, snd_max], [snd_min]]', reductionOp='[+, +, MAX, MIN]')
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, pres, temp, c2, guess, yj, yprev, snd_ratio, &
+                            & pres_pr, i, nit, converged, solid_cell, hot_rej, used_scan, above_root, restored, changed, &
+                            & ratio_ok, pres_ok]', firstprivate='[mask_ib, do_diag, split_diag, do_yprev]', &
+                            & reduction='[[failures, pure_cnt], [solves, updates, cold_mix, hot_mix, hot_rej_cnt, band_cold, &
+                            & band_hot, scan_fb_cnt, enter_001, above_cnt, rest_cnt, chg_cnt, snd_cnt, snd_sum, above_001, &
+                            & rest_001], [update_max, snd_max, snd_max_001, snd_max_1e6], [snd_min, min_p_1e6, &
+                            & min_p_001], [fail_at]]', reductionOp='[+, +, MAX, MIN, MAX]')
         do l = 0, p
             do k = 0, n
                 do j = 0, m
@@ -130,18 +161,19 @@ contains
                         ! phase is absent for the solve, and its conserved mass is left as it is.
                         mj = max(mj, 0._wp); ma = max(ma, 0._wp)
                         guess = q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l)
-                        hot_rej = .false.
+                        hot_rej = .false.; used_scan = .false.; yj = 0._wp
                         if (relax_model == 7) then
                             call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, guess, jwl_pt_start, pt_material, pres, temp, aj, aa, &
                                                              & c2, converged, nit, jwl_matrix_tol)
                         else
                             call s_fast_pt_relax(mj, ma, rhoe, guess, jwl_pt_start, pt_material, aj, aa, converged, nit, hot_rej, &
-                                                 & jwl_pt_tol)
+                                                 & jwl_pt_tol, used_scan)
                         end if
                         if (mj > 0._wp .and. ma > 0._wp) then
                             solves = solves + 1._wp
                             updates = updates + real(nit, wp)
                             update_max = max(update_max, real(nit, wp))
+                            if (used_scan) scan_fb_cnt = scan_fb_cnt + 1._wp
                             yj = mj/(mj + ma)
                             if (yj > 1.e-6_wp .and. yj < 1._wp - 1.e-6_wp) then
                                 if (guess > 1.e-6_wp .and. guess < 1._wp - 1.e-6_wp) then
@@ -151,25 +183,61 @@ contains
                                     cold_mix = cold_mix + 1._wp
                                 end if
                             end if
+                            if (yj > 0.01_wp .and. yj < 0.99_wp) then
+                                if (guess > 1.e-6_wp .and. guess < 1._wp - 1.e-6_wp) then
+                                    band_hot = band_hot + 1._wp
+                                else
+                                    band_cold = band_cold + 1._wp
+                                end if
+                                if (do_yprev) then
+                                    yprev = pt_y_prev(j, k, l)
+                                    if (yprev >= 0._wp .and. (yprev <= 0.01_wp .or. yprev >= 0.99_wp)) then
+                                        enter_001 = enter_001 + 1._wp
+                                    end if
+                                end if
+                            end if
                         end if
+                        if (do_yprev) pt_y_prev(j, k, l) = yj
                         if (converged) then
-                            if (do_diag .and. mj > 0._wp .and. ma > 0._wp) then
+                            if (do_diag .and. .not. split_diag .and. mj > 0._wp .and. ma > 0._wp) then
                                 call s_pt_diag_eval(mj, ma, rhoe, pt_material, aj, aa, jwl_pt_restore, above_root, restored, &
-                                                    & changed, snd_ratio, ratio_ok)
-                                if (above_root) above_cnt = above_cnt + 1._wp
-                                if (restored) rest_cnt = rest_cnt + 1._wp
+                                                    & changed, snd_ratio, ratio_ok, pres_pr, pres_ok)
+                                if (above_root) then
+                                    above_cnt = above_cnt + 1._wp
+                                    if (yj > 0.01_wp .and. yj < 0.99_wp) above_001 = above_001 + 1._wp
+                                end if
+                                if (restored) then
+                                    rest_cnt = rest_cnt + 1._wp
+                                    if (yj > 0.01_wp .and. yj < 0.99_wp) rest_001 = rest_001 + 1._wp
+                                end if
                                 if (changed) chg_cnt = chg_cnt + 1._wp
                                 if (ratio_ok) then
                                     snd_cnt = snd_cnt + 1._wp
                                     snd_sum = snd_sum + snd_ratio
                                     snd_min = min(snd_min, snd_ratio)
                                     snd_max = max(snd_max, snd_ratio)
+                                    if (yj > 1.e-6_wp .and. yj < 1._wp - 1.e-6_wp) snd_max_1e6 = max(snd_max_1e6, snd_ratio)
+                                    if (yj > 0.01_wp .and. yj < 0.99_wp) snd_max_001 = max(snd_max_001, snd_ratio)
+                                end if
+                                if (pres_ok) then
+                                    if (yj > 1.e-6_wp .and. yj < 1._wp - 1.e-6_wp) min_p_1e6 = min(min_p_1e6, pres_pr)
+                                    if (yj > 0.01_wp .and. yj < 0.99_wp) min_p_001 = min(min_p_001, pres_pr)
                                 end if
                             end if
                             q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l) = aj
                             q_cons_vf(eqn_idx%adv%beg + pt_ambient - 1)%sf(j, k, l) = aa
+                        else if (mj + ma > 0._wp .and. mj <= pt_pure_y*(mj + ma)) then
+                            ! Pure ambient by mass: no two-phase equilibrium is needed, the trace products keep a trace volume
+                            q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l) = pt_pure_alpha
+                            q_cons_vf(eqn_idx%adv%beg + pt_ambient - 1)%sf(j, k, l) = 1._wp - pt_pure_alpha
+                            pure_cnt = pure_cnt + 1
+                        else if (mj + ma > 0._wp .and. ma <= pt_pure_y*(mj + ma)) then
+                            q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l) = 1._wp - pt_pure_alpha
+                            q_cons_vf(eqn_idx%adv%beg + pt_ambient - 1)%sf(j, k, l) = pt_pure_alpha
+                            pure_cnt = pure_cnt + 1
                         else
                             failures = failures + 1
+                            fail_at = max(fail_at, 1 + j + (m + 1)*(k + (n + 1)*l))
                         end if
                     end if
                 end do
@@ -178,21 +246,169 @@ contains
         $:END_GPU_PARALLEL_LOOP()
         call system_clock(clock1)
         pt_seconds = pt_seconds + real(clock1 - clock0, wp)/real(rate, wp)
+        if (split_diag .and. failures == 0) then
+            $:GPU_PARALLEL_LOOP(collapse=3, private='[mj, ma, rho, rhoe, aj, aa, yj, snd_ratio, pres_pr, i, solid_cell, &
+                                & above_root, restored, changed, ratio_ok, pres_ok]', firstprivate='[mask_ib]', &
+                                & reduction='[[above_cnt, rest_cnt, chg_cnt, snd_cnt, snd_sum, above_001, rest_001], [snd_max, &
+                                & snd_max_001, snd_max_1e6], [snd_min, min_p_1e6, min_p_001]]', reductionOp='[+, MAX, MIN]')
+            do l = 0, p
+                do k = 0, n
+                    do j = 0, m
+                        solid_cell = .false.
+                        if (mask_ib) solid_cell = (ib_markers%sf(j, k, l) /= 0)
+                        if (.not. solid_cell) then
+                            mj = max(q_cons_vf(eqn_idx%cont%beg + pt_jwl - 1)%sf(j, k, l), 0._wp)
+                            ma = max(q_cons_vf(eqn_idx%cont%beg + pt_ambient - 1)%sf(j, k, l), 0._wp)
+                            if (mj > 0._wp .and. ma > 0._wp) then
+                                rho = mj + ma
+                                rhoe = q_cons_vf(eqn_idx%E)%sf(j, k, l)
+                                $:GPU_LOOP(parallelism='[seq]')
+                                do i = eqn_idx%mom%beg, eqn_idx%mom%end
+                                    rhoe = rhoe - 0.5_wp*q_cons_vf(i)%sf(j, k, l)**2/rho
+                                end do
+                                aj = q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l)
+                                aa = q_cons_vf(eqn_idx%adv%beg + pt_ambient - 1)%sf(j, k, l)
+                                yj = mj/rho
+                                call s_pt_diag_eval(mj, ma, rhoe, pt_material, aj, aa, .false., above_root, restored, changed, &
+                                                    & snd_ratio, ratio_ok, pres_pr, pres_ok)
+                                if (above_root) then
+                                    above_cnt = above_cnt + 1._wp
+                                    if (yj > 0.01_wp .and. yj < 0.99_wp) above_001 = above_001 + 1._wp
+                                end if
+                                if (ratio_ok) then
+                                    snd_cnt = snd_cnt + 1._wp
+                                    snd_sum = snd_sum + snd_ratio
+                                    snd_min = min(snd_min, snd_ratio)
+                                    snd_max = max(snd_max, snd_ratio)
+                                    if (yj > 1.e-6_wp .and. yj < 1._wp - 1.e-6_wp) snd_max_1e6 = max(snd_max_1e6, snd_ratio)
+                                    if (yj > 0.01_wp .and. yj < 0.99_wp) snd_max_001 = max(snd_max_001, snd_ratio)
+                                end if
+                                if (pres_ok) then
+                                    if (yj > 1.e-6_wp .and. yj < 1._wp - 1.e-6_wp) min_p_1e6 = min(min_p_1e6, pres_pr)
+                                    if (yj > 0.01_wp .and. yj < 0.99_wp) min_p_001 = min(min_p_001, pres_pr)
+                                end if
+                            end if
+                        end if
+                    end do
+                end do
+            end do
+            $:END_GPU_PARALLEL_LOOP()
+            call system_clock(clock2)
+            pt_diag_seconds = pt_diag_seconds + real(clock2 - clock1, wp)/real(rate, wp)
+        end if
         pt_cells = pt_cells + real((m + 1)*(n + 1)*(p + 1), wp)
         pt_solves = pt_solves + solves; pt_updates = pt_updates + updates; pt_update_max = max(pt_update_max, update_max)
         pt_cold_mix = pt_cold_mix + cold_mix; pt_hot_mix = pt_hot_mix + hot_mix; pt_hot_rej = pt_hot_rej + hot_rej_cnt
+        pt_band_cold = pt_band_cold + band_cold; pt_band_hot = pt_band_hot + band_hot; pt_scan_fb = pt_scan_fb + scan_fb_cnt
+        pt_pure = pt_pure + real(pure_cnt, wp)
+        pt_enter_001 = pt_enter_001 + enter_001
         if (do_diag) then
             pt_above_root = pt_above_root + above_cnt
+            pt_above_001 = pt_above_001 + above_001
             pt_restored = pt_restored + rest_cnt
+            pt_rest_001 = pt_rest_001 + rest_001
             pt_changed = pt_changed + chg_cnt
             pt_sound_count = pt_sound_count + snd_cnt
             pt_sound_sum = pt_sound_sum + snd_sum
             pt_sound_min = min(pt_sound_min, snd_min)
             pt_sound_max = max(pt_sound_max, snd_max)
+            pt_snd_max_001 = max(pt_snd_max_001, snd_max_001)
+            pt_snd_max_1e6 = max(pt_snd_max_1e6, snd_max_1e6)
+            pt_min_p_1e6 = min(pt_min_p_1e6, min_p_1e6)
+            pt_min_p_001 = min(pt_min_p_001, min_p_001)
         end if
+        if (jwl_pt_diagnostics) then
+            call s_mpi_allreduce_sum(solves, g_sum(1))
+            call s_mpi_allreduce_sum(updates, g_sum(2))
+            call s_mpi_allreduce_sum(cold_mix, g_sum(3))
+            call s_mpi_allreduce_sum(hot_mix, g_sum(4))
+            call s_mpi_allreduce_sum(hot_rej_cnt, g_sum(5))
+            call s_mpi_allreduce_sum(scan_fb_cnt, g_sum(6))
+            call s_mpi_allreduce_sum(real(failures, wp), g_sum(7))
+            call s_mpi_allreduce_sum(band_cold, g_sum(8))
+            call s_mpi_allreduce_sum(band_hot, g_sum(9))
+            call s_mpi_allreduce_sum(above_cnt, g_sum(10))
+            call s_mpi_allreduce_sum(rest_cnt, g_sum(11))
+            call s_mpi_allreduce_sum(enter_001, g_sum(12))
+            call s_mpi_allreduce_sum(above_001, g_sum(13))
+            call s_mpi_allreduce_sum(rest_001, g_sum(14))
+            call s_mpi_allreduce_max(update_max, g_max(1))
+            call s_mpi_allreduce_max(snd_max, g_max(2))
+            call s_mpi_allreduce_max(snd_max_1e6, g_max(3))
+            call s_mpi_allreduce_max(snd_max_001, g_max(4))
+            call s_mpi_allreduce_min(min_p_1e6, g_min(1))
+            call s_mpi_allreduce_min(min_p_001, g_min(2))
+            if (proc_rank == 0) then
+                if (pt_call_unit == 0) then
+                    open (newunit=pt_call_unit, file='pt_calls.dat', status='replace')
+                    write (pt_call_unit, &
+                           & '(A)') &
+                           & '# call solves updates update_max cold_1e6 hot_1e6 hot_rej scan_fb failures cold_001 hot_001 above_root restored snd_max min_p_1e6 min_p_001 enter_001 above_001 rest_001 snd_max_1e6 snd_max_001'
+                end if
+                pt_call_idx = pt_call_idx + 1
+                write (pt_call_unit, '(I8,20(1X,ES14.6))') pt_call_idx, g_sum(1), g_sum(2), g_max(1), g_sum(3), g_sum(4), &
+                       & g_sum(5), g_sum(6), g_sum(7), g_sum(8), g_sum(9), g_sum(10), g_sum(11), g_max(2), g_min(1), g_min(2), &
+                       & g_sum(12), g_sum(13), g_sum(14), g_max(3), g_max(4)
+                flush (pt_call_unit)
+            end if
+        end if
+        if (failures > 0) call s_report_pt_failure(q_cons_vf, failures, fail_at)
         @:PROHIBIT(failures > 0, 'JWL PT relaxation failed: no converged positive, hyperbolic equilibrium in one or more cells.')
 
     end subroutine s_relax_jwl_pt
+
+    !> Print the location and input state of the last failing cell (linear index fail_at, from 1), and retry it on the host with
+    !! every start rule and both solvers.
+    impure subroutine s_report_pt_failure(q_cons_vf, failures, fail_at)
+
+        type(scalar_field), dimension(sys_size), intent(in) :: q_cons_vf
+        integer, intent(in)                                 :: failures, fail_at
+        integer                                             :: j, k, l, i, ii, st, nit
+        real(wp)                                            :: mj, ma, rhoe, guess, aj, aa, pres, temp, c2, ec, pc, dpc
+        logical                                             :: ok, hot_rej
+
+        l = (fail_at - 1)/((m + 1)*(n + 1))
+        k = (fail_at - 1 - l*(m + 1)*(n + 1))/(m + 1)
+        j = fail_at - 1 - (m + 1)*(k + (n + 1)*l)
+        $:GPU_PARALLEL_LOOP(private='[i]')
+        do ii = 1, 1
+            pt_fail(1) = q_cons_vf(eqn_idx%cont%beg + pt_jwl - 1)%sf(j, k, l)
+            pt_fail(2) = q_cons_vf(eqn_idx%cont%beg + pt_ambient - 1)%sf(j, k, l)
+            pt_fail(3) = q_cons_vf(eqn_idx%E)%sf(j, k, l)
+            pt_fail(4) = 0._wp
+            $:GPU_LOOP(parallelism='[seq]')
+            do i = eqn_idx%mom%beg, eqn_idx%mom%end
+                pt_fail(4) = pt_fail(4) + q_cons_vf(i)%sf(j, k, l)**2
+            end do
+            pt_fail(5) = q_cons_vf(eqn_idx%adv%beg + pt_jwl - 1)%sf(j, k, l)
+            pt_fail(6) = q_cons_vf(eqn_idx%adv%beg + pt_ambient - 1)%sf(j, k, l)
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+        $:GPU_UPDATE(host='[pt_fail]')
+        mj = max(pt_fail(1), 0._wp); ma = max(pt_fail(2), 0._wp); guess = pt_fail(5)
+        rhoe = pt_fail(3)
+        if (mj + ma > 0._wp) rhoe = rhoe - 0.5_wp*pt_fail(4)/(mj + ma)
+        ec = (pt_material%a/pt_material%r1 + pt_material%b/pt_material%r2)/pt_material%rho0
+        print '(A,I0,A,I0,A,3(I0,1X))', ' JWL PT failure on rank ', proc_rank, ': ', failures, ' cells; last at local j k l ', j, &
+            & k, l
+        if (p > 0) then
+            print '(A,3ES14.6)', '   x y z ', x_cc(j), y_cc(k), z_cc(l)
+        else if (n > 0) then
+            print '(A,2ES14.6)', '   x y ', x_cc(j), y_cc(k)
+        end if
+        print '(A,6ES14.6)', '   rho_j rho_a E |rho u|^2 alpha_j alpha_a ', pt_fail
+        print '(A,3ES14.6)', '   internal energy rho e, mj*ec_max, Y_j ', rhoe, mj*ec, mj/max(mj + ma, tiny(1._wp))
+        do st = 0, 7
+            call s_fast_pt_relax(mj, ma, rhoe, guess, st, pt_material, aj, aa, ok, nit, hot_rej, jwl_pt_tol)
+            print '(A,I0,A,L1,A,I0,A,ES14.6)', '   host retry fast start ', st, ': converged ', ok, ', updates ', nit, &
+                & ', alpha_j ', aj
+            call s_jwl_pt_equilibrium_matrix(mj, ma, rhoe, guess, st, pt_material, pres, temp, aj, aa, c2, ok, nit, jwl_matrix_tol)
+            print '(A,I0,A,L1,A,I0,A,3ES14.6)', '   host retry 4x4 start ', st, ': converged ', ok, ', updates ', nit, &
+                & ', p T alpha_j ', pres, temp, aj
+        end do
+        flush (6)
+
+    end subroutine s_report_pt_failure
 
     !> Apply pT- or pTg-equilibrium relaxation with mass depletion based on the incoming state conditions.
     subroutine s_infinite_relaxation_k(q_cons_vf, ib_markers)
@@ -632,6 +848,8 @@ contains
     impure subroutine s_finalize_relaxation_solver_module
 
         real(wp) :: solves, updates, update_max, seconds, cells, cold_mix, hot_mix, hot_rej, tot_mix
+        real(wp) :: band_cold, band_hot, band_tot, scan_fb, min_p_1e6, min_p_001, pure_fb
+        real(wp) :: enter_001, above_001, rest_001, snd_max_001, snd_max_1e6, diag_seconds
         real(wp) :: above_root, restored, changed, snd_cnt, snd_sum, snd_min, snd_max
 
         if (pt_jwl == 0) return
@@ -641,8 +859,14 @@ contains
         call s_mpi_allreduce_sum(pt_cold_mix, cold_mix)
         call s_mpi_allreduce_sum(pt_hot_mix, hot_mix)
         call s_mpi_allreduce_sum(pt_hot_rej, hot_rej)
+        call s_mpi_allreduce_sum(pt_band_cold, band_cold)
+        call s_mpi_allreduce_sum(pt_band_hot, band_hot)
+        call s_mpi_allreduce_sum(pt_scan_fb, scan_fb)
+        call s_mpi_allreduce_sum(pt_pure, pure_fb)
+        call s_mpi_allreduce_sum(pt_enter_001, enter_001)
         call s_mpi_allreduce_max(pt_update_max, update_max)
         call s_mpi_allreduce_max(pt_seconds, seconds)
+        call s_mpi_allreduce_max(pt_diag_seconds, diag_seconds)
         if (jwl_pt_diagnostics .or. jwl_pt_restore) then
             call s_mpi_allreduce_sum(pt_above_root, above_root)
             call s_mpi_allreduce_sum(pt_restored, restored)
@@ -651,6 +875,19 @@ contains
             call s_mpi_allreduce_sum(pt_sound_sum, snd_sum)
             call s_mpi_allreduce_min(pt_sound_min, snd_min)
             call s_mpi_allreduce_max(pt_sound_max, snd_max)
+            call s_mpi_allreduce_sum(pt_above_001, above_001)
+            call s_mpi_allreduce_sum(pt_rest_001, rest_001)
+            call s_mpi_allreduce_max(pt_snd_max_1e6, snd_max_1e6)
+            call s_mpi_allreduce_max(pt_snd_max_001, snd_max_001)
+            call s_mpi_allreduce_min(pt_min_p_1e6, min_p_1e6)
+            call s_mpi_allreduce_min(pt_min_p_001, min_p_001)
+        end if
+        if (allocated(pt_y_prev)) then
+            @:DEALLOCATE(pt_y_prev)
+        end if
+        if (proc_rank == 0 .and. pt_call_unit /= 0) then
+            close (pt_call_unit)
+            pt_call_unit = 0
         end if
         if (proc_rank == 0) then
             print '(A,I0,A,I0)', ' JWL PT relaxation: relax_model ', relax_model, ', jwl_pt_start ', jwl_pt_start
@@ -661,6 +898,13 @@ contains
             if (tot_mix > 0._wp) print '(A,ES12.5,A,ES12.5,A,F7.3,A,ES12.5,A,F7.3,A)', &
                 & '   mixing zone (1e-6 < Y < 1-1e-6): newly mixed ', cold_mix, ', persistently mixed ', hot_mix, ' (f_cold=', &
                 & 100._wp*cold_mix/tot_mix, '%), hot rejected ', hot_rej, ' (f_rej=', 100._wp*hot_rej/max(hot_mix, 1._wp), '%)'
+            band_tot = band_cold + band_hot
+            if (band_tot > 0._wp) print '(A,ES12.5,A,ES12.5,A,F7.3,A)', '   interface band (0.01 < Y < 0.99): newly mixed ', &
+                & band_cold, ', persistently mixed ', band_hot, ' (f_cold=', 100._wp*band_cold/band_tot, '%)'
+            if (band_tot > 0._wp) print '(A,ES12.5,A,F7.3,A)', '   interface band entries (0.01 < Y < 0.99): ', enter_001, &
+                & ' (f_enter=', 100._wp*enter_001/band_tot, '%)'
+            print '(A,ES12.5)', '   scan fallbacks (ns > 0) ', scan_fb
+            print '(A,ES12.5)', '   pure-limit cells (no equilibrium, Y or 1-Y <= 1e-8) ', pure_fb
             if (jwl_pt_diagnostics .or. jwl_pt_restore) then
                 print '(A,ES12.5)', '   above-root returns ', above_root
                 print '(A,ES12.5)', '   above-root corrections ', restored
@@ -671,6 +915,14 @@ contains
                     print '(A,ES12.5)', '   sound-speed ratio mean ', snd_sum/snd_cnt
                     print '(A,ES12.5)', '   sound-speed ratio max ', snd_max
                 end if
+                print '(A,ES12.5)', '   above-root returns (0.01 < Y < 0.99) ', above_001
+                print '(A,ES12.5)', '   above-root corrections (0.01 < Y < 0.99) ', rest_001
+                print '(A,ES12.5)', '   sound-speed ratio max (1e-6 < Y < 1-1e-6) ', snd_max_1e6
+                print '(A,ES12.5)', '   sound-speed ratio max (0.01 < Y < 0.99) ', snd_max_001
+                print '(A,ES12.5)', '   min products pressure (1e-6 < Y < 1-1e-6) ', min_p_1e6
+                print '(A,ES12.5)', '   min products pressure (0.01 < Y < 0.99) ', min_p_001
+                if (diag_seconds > 0._wp) print '(A,ES12.5,A)', '   wall time in separate diag loop (slowest rank) ', &
+                    & diag_seconds, ' s'
             end if
             print '(A,ES12.5,A)', '   wall time in the relaxation loop (slowest rank) ', seconds, ' s'
             if (cells > 0._wp) print '(A,ES12.5,A)', '   per cell visited (all ranks) ', seconds*real(num_procs, &
