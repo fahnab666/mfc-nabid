@@ -83,9 +83,9 @@ contains
             call s_update_cell_bounds(cells_bounds, m, n, p)
 
             if (down_sample) then
-                m = int((m + 1)/3) - 1
-                n = int((n + 1)/3) - 1
-                p = int((p + 1)/3) - 1
+                m = int((m + 1)/down_sample_factor) - 1
+                n = int((n + 1)/down_sample_factor) - 1
+                p = int((p + 1)/down_sample_factor) - 1
             end if
 
             ! LSO-filtered output saved on a coarser grid: shrink m/n/p to match the file.
@@ -340,12 +340,14 @@ contains
              & -offset_z%beg:p + offset_z%end) :: liutex_mag
         real(wp), dimension(-offset_x%beg:m + offset_x%end,-offset_y%beg:n + offset_y%end,-offset_z%beg:p + offset_z%end, &
              & 3) :: liutex_axis
-        integer                         :: i, j, k, l, kx, ky, kz, kf, j_glb, k_glb, l_glb
-        character(50)                   :: filename
-        logical                         :: file_exists
-        real(wp), dimension(num_fluids) :: alpha_rho
-        real(wp)                        :: T
-        integer                         :: x_beg, x_end, y_beg, y_end, z_beg, z_end
+        integer                          :: i, j, k, l, kx, ky, kz, kf, j_glb, k_glb, l_glb
+        character(50)                    :: filename
+        logical                          :: file_exists
+        real(wp), dimension(num_fluids)  :: alpha_rho
+        real(wp)                         :: T
+        real(wp)                         :: gamma_c  !< gamma for the sound speed (local frozen value for a reacting mixture)
+        real(wp), dimension(num_species) :: Ys
+        integer                          :: x_beg, x_end, y_beg, y_end, z_beg, z_end
 
         if (output_partial_domain) then
             call s_define_output_region
@@ -687,8 +689,16 @@ contains
 
                         pres = q_prim_vf(eqn_idx%E)%sf(i, j, k)
 
-                        call s_compute_speed_of_sound(pres, rho_sf(i, j, k), gamma_sf(i, j, k), pi_inf_sf(i, j, k), adv, c, &
-                                                      & alpha_rho)
+                        ! Reacting mixture: the local frozen gamma, as in the simulation's CFL and probes
+                        gamma_c = gamma_sf(i, j, k)
+                        if (chemistry .and. model_eqns == model_eqns_5eq .and. rho_sf(i, j, k) > 0._wp) then
+                            do l = 1, num_species
+                                Ys(l) = q_prim_vf(eqn_idx%species%beg + l - 1)%sf(i, j, k)
+                            end do
+                            call s_compute_frozen_gamma(Ys, pres, rho_sf(i, j, k), gamma_c)
+                        end if
+
+                        call s_compute_speed_of_sound(pres, rho_sf(i, j, k), gamma_c, pi_inf_sf(i, j, k), adv, c, alpha_rho)
 
                         out%q_sf(i, j, k) = c
                     end do
@@ -704,9 +714,9 @@ contains
                 do k = -offset_z%beg, p + offset_z%end
                     do j = -offset_y%beg, n + offset_y%end
                         do i = -offset_x%beg, m + offset_x%end
-                            call s_phase_temperature(q_prim_vf(eqn_idx%cont%beg + l - 1)%sf(i, j, &
-                                                     & k)/max(q_prim_vf(eqn_idx%E + l)%sf(i, j, k), sgm_eps), &
-                                                     & q_prim_vf(eqn_idx%E)%sf(i, j, k), l, T)
+                            call s_phase_temperature(real(q_prim_vf(eqn_idx%cont%beg + l - 1)%sf(i, j, k), &
+                                                     & kind=wp)/max(real(q_prim_vf(eqn_idx%E + l)%sf(i, j, k), kind=wp), &
+                                                     & sgm_eps), real(q_prim_vf(eqn_idx%E)%sf(i, j, k), kind=wp), l, T)
                             out%q_sf(i, j, k) = T
                         end do
                     end do
@@ -768,38 +778,7 @@ contains
             end do
         end if
 
-        if (bubbles_euler) then
-            ! nR
-            do i = 1, nb
-                write (varname, '(A,I3.3)') 'nR', i
-                call s_write_field(varname, t_step, q_cons_vf(qbmm_idx%rs(i)), x_beg, x_end, y_beg, y_end, z_beg, z_end)
-            end do
-
-            ! nRdot
-            do i = 1, nb
-                write (varname, '(A,I3.3)') 'nV', i
-                call s_write_field(varname, t_step, q_cons_vf(qbmm_idx%vs(i)), x_beg, x_end, y_beg, y_end, z_beg, z_end)
-            end do
-            if ((polytropic .neqv. .true.) .and. (.not. qbmm)) then
-                ! nP
-                do i = 1, nb
-                    write (varname, '(A,I3.3)') 'nP', i
-                    call s_write_field(varname, t_step, q_cons_vf(qbmm_idx%ps(i)), x_beg, x_end, y_beg, y_end, z_beg, z_end)
-                end do
-
-                ! nM
-                do i = 1, nb
-                    write (varname, '(A,I3.3)') 'nM', i
-                    call s_write_field(varname, t_step, q_cons_vf(qbmm_idx%ms(i)), x_beg, x_end, y_beg, y_end, z_beg, z_end)
-                end do
-            end if
-
-            ! number density
-            if (adv_n) then
-                write (varname, '(A)') 'n'
-                call s_write_field(varname, t_step, q_cons_vf(eqn_idx%n), x_beg, x_end, y_beg, y_end, z_beg, z_end)
-            end if
-        end if
+        if (bubbles_euler) call s_write_bubble_moment_fields(t_step, varname, x_beg, x_end, y_beg, y_end, z_beg, z_end)
 
         if (euler_lagrange) then
             ! Void fraction field
@@ -824,6 +803,48 @@ contains
         call s_close_formatted_database_file()
 
     end subroutine s_save_data
+
+    !> Write the Euler-Euler bubble fields (nR, nRdot, nP, nM, number density) to the formatted database files.
+    impure subroutine s_write_bubble_moment_fields(t_step, varname, x_beg, x_end, y_beg, y_end, z_beg, z_end)
+
+        integer, intent(in)                    :: t_step
+        character(LEN=name_len), intent(inout) :: varname
+        integer, intent(in)                    :: x_beg, x_end, y_beg, y_end, z_beg, z_end
+        integer                                :: i
+
+        ! nR
+
+        do i = 1, nb
+            write (varname, '(A,I3.3)') 'nR', i
+            call s_write_field(varname, t_step, q_cons_vf(qbmm_idx%rs(i)), x_beg, x_end, y_beg, y_end, z_beg, z_end)
+        end do
+
+        ! nRdot
+        do i = 1, nb
+            write (varname, '(A,I3.3)') 'nV', i
+            call s_write_field(varname, t_step, q_cons_vf(qbmm_idx%vs(i)), x_beg, x_end, y_beg, y_end, z_beg, z_end)
+        end do
+        if ((polytropic .neqv. .true.) .and. (.not. qbmm)) then
+            ! nP
+            do i = 1, nb
+                write (varname, '(A,I3.3)') 'nP', i
+                call s_write_field(varname, t_step, q_cons_vf(qbmm_idx%ps(i)), x_beg, x_end, y_beg, y_end, z_beg, z_end)
+            end do
+
+            ! nM
+            do i = 1, nb
+                write (varname, '(A,I3.3)') 'nM', i
+                call s_write_field(varname, t_step, q_cons_vf(qbmm_idx%ms(i)), x_beg, x_end, y_beg, y_end, z_beg, z_end)
+            end do
+        end if
+
+        ! number density
+        if (adv_n) then
+            write (varname, '(A)') 'n'
+            call s_write_field(varname, t_step, q_cons_vf(eqn_idx%n), x_beg, x_end, y_beg, y_end, z_beg, z_end)
+        end if
+
+    end subroutine s_write_bubble_moment_fields
 
     !> Fill out%q_sf from src (if given), write varname to the database, and clear varname.
     !! @param varname  field name (set by caller); blanked on return
@@ -1661,7 +1682,8 @@ contains
         ib_bc_z = bc_z
 
         call s_initialize_parallel_io()
-        output_offsets = (/offset_x, offset_y, offset_z/)
+        output_offsets(:)%beg = 0
+        output_offsets(:)%end = 0
         call s_mpi_decompose_computational_domain(write_silo_ghost_offsets=format == format_silo, adjust_local_domains=.false., &
             & output_offsets=output_offsets, stencil_free=lso_filter_wrt .and. lso_down_sample_factor > 1)
         offset_x = output_offsets(1)

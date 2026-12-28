@@ -16,10 +16,11 @@ module m_amr_transfer
 
     use m_derived_types
     use m_global_parameters
+    use m_amr_cyl
     use m_mpi_proxy, only: s_mpi_abort
     use m_mpi_common, only: s_mpi_allreduce_integer_max
-    use m_amr_registers, only: s_amr_reflux_apply_faces, s_amr_parent_foot, freg, s_amr_reg_prepare, s_amr_reflux_faces, &
-        & f_amr_block_near
+    use m_amr_registers, only: f_amr_cyl_child_xi, f_amr_cyl_child_w, s_amr_cyl_parent_frame, s_amr_reflux_apply_faces, &
+        & s_amr_cap_spread_faces, s_amr_parent_foot, freg, s_amr_reg_prepare, s_amr_reflux_faces, f_amr_block_near
     use m_phase_timing
     use m_amr_state
     use m_amr_wave
@@ -425,11 +426,11 @@ contains
     impure subroutine s_prolong_one_var(qc, loc, ivar)
 
         type(scalar_field), intent(in) :: qc
-        integer, intent(in)            :: loc, ivar                     !< flat-store slot and variable of the fine target
-        integer                        :: fi, fj, fk, ci, cj, ck, ox, oy, oz, rrat, mm, nn, pp, il1, il2, il3, ky, kz, wy, wz
-        real(wp)                       :: u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz
-        real(wp)                       :: q5(-2:2), pl(-2:2), ln(-2:2)  !< staged x, y, z
-        logical                        :: d2, d3, quart
+        integer, intent(in) :: loc, ivar          !< flat-store slot and variable of the fine target
+        integer :: fi, fj, fk, ci, cj, ck, ox, oy, oz, rrat, mm, nn, pp, il1, il2, il3, ky, kz, wy, wz, iq, jcy, lcy
+        real(wp) :: u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz
+        real(wp) :: q5(-2:2), pl(-2:2), ln(-2:2)  !< staged x, y, z
+        logical :: d2, d3, quart, cyl
 
         ! qc is the gathered patch amr_cg: amr_isect_lo + f/rr - amr_cpat_off = nmar + f/rr is the patch-local coarse index.
         ! Device kernel reading the patch's device mirror (pushed once per dispatch by s_interpolate_coarse_to_fine).
@@ -438,9 +439,12 @@ contains
         rrat = amr_slots(amr_cur)%amr_ref_ratio
         mm = amr_slots(amr_cur)%m; nn = amr_slots(amr_cur)%n; pp = amr_slots(amr_cur)%p
         il1 = amr_isect_lo(1); il2 = amr_isect_lo(2); il3 = amr_isect_lo(3)
+        jcy = 0; lcy = 1
+        if (amr_cyl) call s_amr_cyl_parent_frame(amr_cur, f_amr_parent_block(amr_cur), jcy, lcy)
         d2 = n_glb > 0; d3 = p_glb > 0
-        quart = amr_prolong == 2; wy = merge(2, 0, d2); wz = merge(2, 0, d3)
-        $:GPU_PARALLEL_LOOP(collapse=3, private='[ci, cj, ck, xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, ky, kz, q5, pl, ln]')
+        quart = amr_prolong == 2; wy = merge(2, 0, d2); wz = merge(2, 0, d3); cyl = amr_cyl
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[ci, cj, ck, xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, ky, kz, q5, pl, ln, &
+                            & iq]', firstprivate='[cyl, jcy, lcy]')
         do fk = 0, pp
             do fj = 0, nn
                 do fi = 0, mm
@@ -448,19 +452,23 @@ contains
                     xiz = 0._wp; if (d3) xiz = (real(mod(fk, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
                     cj = il2 + fj/rrat - oy; if (.not. d2) cj = 0
                     xiy = 0._wp; if (d2) xiy = (real(mod(fj, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
+                    if (d2 .and. amr_cyl) xiy = f_amr_cyl_child_xi(jcy + il2 + fj/rrat, mod(fj, rrat), rrat, lcy)
                     ci = il1 + fi/rrat - ox
                     xix = (real(mod(fi, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
                     if (quart) then
                         do kz = -wz, wz
                             do ky = -wy, wy
-                                q5 = real(qc%sf(ci - 2:ci + 2,cj + ky, ck + kz), wp)
-                                pl(ky) = f_amr_quartic_half(q5, xix)
+                                do iq = -2, 2
+                                    q5(iq) = real(qc%sf(ci + iq, cj + ky, ck + kz), wp)
+                                end do
+                                pl(ky) = f_amr_quartic_child(q5, xix)
                             end do
                             ln(kz) = pl(0)
-                            if (d2) ln(kz) = f_amr_quartic_half(pl, xiy)
+                            if (d2 .and. .not. cyl) ln(kz) = f_amr_quartic_child(pl, xiy)
+                            if (d2 .and. cyl) ln(kz) = f_amr_cyl_quartic_child(pl, jcy + il2 + fj/rrat, mod(fj, rrat), rrat, lcy)
                         end do
                         u0 = ln(0)
-                        if (d3) u0 = f_amr_quartic_half(ln, xiz)
+                        if (d3) u0 = f_amr_quartic_child(ln, xiz)
                         amr_cons_st(fi, fj, fk, ivar, loc) = u0
                     else
                         u0 = real(qc%sf(ci, cj, ck), wp)
@@ -482,16 +490,94 @@ contains
 
     end subroutine s_prolong_one_var
 
-    !> Quartic safety net (amr_prolong = 2): a parent whose children leave the admissible state (non-positive density or internal
-    !! energy) is re-prolonged minmod-limited linear in every variable.
+    !> 3D cylindrical: the (r, theta) momentum pair of the fine interior is a vector. s_prolong_one_var interpolated its two
+    !! components as any other variable; this corrects each along the theta line through the parent. Restriction maps the children
+    !! to the parent's basis (f_amr_cyl3_turn), and the corrections of a parent's children then average to zero.
+    impure subroutine s_prolong_cyl3_pair(qc, loc)
+
+        type(scalar_field), dimension(amr_nst), intent(in) :: qc
+        integer, intent(in) :: loc  !< flat-store slot of the fine target
+        integer :: fi, fj, fk, ci, cj, ck, ox, oy, oz, rrat, mm, nn, pp, il1, il2, il3, kz, iq, ivr, ivt, jcy, lcy
+        real(wp) :: xiz, dthc, cr, ct, br, bt, sl, q5(-2:2), pl(-2:2), ln(-2:2)
+        logical :: quart
+
+        ! qc is the gathered patch amr_cg, indexed as in s_prolong_one_var
+
+        ox = amr_cpat_off(1); oy = amr_cpat_off(2); oz = amr_cpat_off(3)
+        rrat = amr_slots(amr_cur)%amr_ref_ratio
+        mm = amr_slots(amr_cur)%m; nn = amr_slots(amr_cur)%n; pp = amr_slots(amr_cur)%p
+        il1 = amr_isect_lo(1); il2 = amr_isect_lo(2); il3 = amr_isect_lo(3)
+        jcy = 0; lcy = 1
+        call s_amr_cyl_parent_frame(amr_cur, f_amr_parent_block(amr_cur), jcy, lcy)
+        quart = amr_prolong == 2
+        ivr = eqn_idx%mom%beg + 1; ivt = eqn_idx%mom%end; dthc = 2._wp*pi/real((p_glb + 1)*lcy, wp)
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[ci, cj, ck, xiz, kz, iq, cr, ct, br, bt, sl, q5, pl, ln]', &
+                            & firstprivate='[quart, dthc, ivr, ivt]')
+        do fk = 0, pp
+            do fj = 0, nn
+                do fi = 0, mm
+                    ci = il1 + fi/rrat - ox; cj = il2 + fj/rrat - oy; ck = il3 + fk/rrat - oz
+                    xiz = (real(mod(fk, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
+                    if (quart) then
+                        ! 3D cylindrical: the momentum pair is a vector. Along the theta line through the parent, the interpolation
+                        ! of each component (br, bt) is replaced by that of the mapped pair (f_amr_cyl3_turn), mapped to the child's
+                        ! basis. The mapped pair of an axisymmetric pair and of a uniform vector is a constant plus tan(k dthc/2)
+                        ! times a constant: that part (slope sl) is taken out, evaluated at the child as tan(xiz dthc/2), and the
+                        ! rest is interpolated.
+                        do iq = 1, 2
+                            do kz = -2, 2
+                                ln(kz) = f_amr_cyl3_turn(real(qc(ivr)%sf(ci, cj, ck + kz), wp), real(qc(ivt)%sf(ci, cj, ck + kz), &
+                                   & wp), real(kz, wp)*dthc, iq == 2)
+                            end do
+                            sl = (ln(1) - ln(-1))/(2._wp*tan(0.5_wp*dthc))
+                            do kz = -2, 2
+                                ln(kz) = ln(kz) - tan(0.5_wp*real(kz, wp)*dthc)*sl
+                            end do
+                            if (iq == 1) cr = f_amr_quartic_child(ln, xiz) + tan(0.5_wp*xiz*dthc)*sl
+                            if (iq == 2) ct = f_amr_quartic_child(ln, xiz) + tan(0.5_wp*xiz*dthc)*sl
+                        end do
+                        do kz = -2, 2
+                            q5(kz) = real(qc(ivr)%sf(ci, cj, ck + kz), wp); pl(kz) = real(qc(ivt)%sf(ci, cj, ck + kz), wp)
+                        end do
+                        br = f_amr_quartic_child(q5, xiz); bt = f_amr_quartic_child(pl, xiz)
+                        amr_cons_st(fi, fj, fk, ivr, loc) = real(amr_cons_st(fi, fj, fk, ivr, loc), wp) + f_amr_cyl3_unturn(cr, &
+                                    & ct, xiz*dthc, .false.) - br
+                        amr_cons_st(fi, fj, fk, ivt, loc) = real(amr_cons_st(fi, fj, fk, ivt, loc), wp) + f_amr_cyl3_unturn(cr, &
+                                    & ct, xiz*dthc, .true.) - bt
+                    else
+                        ! limited linear: f_amr_cyl3_lin_fix
+                        cr = f_amr_cyl3_lin_fix(real(qc(ivr)%sf(ci, cj, ck - 1), wp), real(qc(ivr)%sf(ci, cj, ck), wp), &
+                                                & real(qc(ivr)%sf(ci, cj, ck + 1), wp), real(qc(ivt)%sf(ci, cj, ck - 1), wp), &
+                                                & real(qc(ivt)%sf(ci, cj, ck), wp), real(qc(ivt)%sf(ci, cj, ck + 1), wp), xiz, &
+                                                & dthc, .false.)
+                        ct = f_amr_cyl3_lin_fix(real(qc(ivr)%sf(ci, cj, ck - 1), wp), real(qc(ivr)%sf(ci, cj, ck), wp), &
+                                                & real(qc(ivr)%sf(ci, cj, ck + 1), wp), real(qc(ivt)%sf(ci, cj, ck - 1), wp), &
+                                                & real(qc(ivt)%sf(ci, cj, ck), wp), real(qc(ivt)%sf(ci, cj, ck + 1), wp), xiz, &
+                                                & dthc, .true.)
+                        amr_cons_st(fi, fj, fk, ivr, loc) = real(amr_cons_st(fi, fj, fk, ivr, loc), wp) + cr
+                        amr_cons_st(fi, fj, fk, ivt, loc) = real(amr_cons_st(fi, fj, fk, ivt, loc), wp) + ct
+                    end if
+                end do
+            end do
+        end do
+        $:END_GPU_PARALLEL_LOOP()
+
+    end subroutine s_prolong_cyl3_pair
+
+    !> Positivity safety net: a parent whose children leave the admissible state (non-positive density or internal energy) is
+    !! re-prolonged minmod-limited linear (amr_prolong = 2) and, if still inadmissible, every child takes the parent state. The
+    !! parent cell's indices are px, py, pz: a local named pi would hide the constant pi.
     impure subroutine s_prolong_guard(qc, loc)
 
-        type(scalar_field), dimension(sys_size), intent(in) :: qc
-        integer, intent(in)                                 :: loc
-        integer                                             :: i, pi, pj, pk, a, b, c, fi, fj, fk, ci, cj, ck, rrat, ry, rz
-        integer                                             :: ox, oy, oz, il1, il2, il3, nx, ny, nz, advb, adve, spb, spe
-        real(wp)                                            :: u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz
-        logical                                             :: d2, d3, bad, skip_alpha
+        type(scalar_field), dimension(amr_nst), intent(in) :: qc
+        integer, intent(in)                                :: loc
+        integer                                            :: i, px, py, pz, a, b, c, fi, fj, fk, ci, cj, ck, rrat, ry, rz
+        integer                                            :: ox, oy, oz, il1, il2, il3, nx, ny, nz, advb, adve, spb, spe, jcy, lcy
+        real(wp)                                           :: u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz
+        logical                                            :: d2, d3, bad, skip_alpha, cyl
+        integer                                            :: ivr, ivt  !< 3D cylindrical: the (r, theta) momentum pair
+        real(wp)                                           :: vr, vt, dthc, cr, ct
+        logical                                            :: rot
 
         ox = amr_cpat_off(1); oy = amr_cpat_off(2); oz = amr_cpat_off(3)
         rrat = amr_slots(amr_cur)%amr_ref_ratio
@@ -501,33 +587,39 @@ contains
         nx = (amr_slots(amr_cur)%m + 1)/rrat; ny = (amr_slots(amr_cur)%n + 1)/ry; nz = (amr_slots(amr_cur)%p + 1)/rz
         skip_alpha = num_fluids > 1 .and. (.not. bubbles_lagrange)
         advb = eqn_idx%adv%beg; adve = eqn_idx%adv%end; spb = eqn_idx%species%beg; spe = eqn_idx%species%end
-        $:GPU_PARALLEL_LOOP(collapse=3, &
-                            & private='[i, a, b, c, fi, fj, fk, ci, cj, ck, xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, bad]')
-        do pk = 0, nz - 1
-            do pj = 0, ny - 1
-                do pi = 0, nx - 1
+        jcy = 0; lcy = 1; cyl = amr_cyl
+        if (cyl) call s_amr_cyl_parent_frame(amr_cur, f_amr_parent_block(amr_cur), jcy, lcy)
+        rot = amr_cyl3; ivr = eqn_idx%mom%beg + 1; ivt = eqn_idx%mom%end; dthc = 2._wp*pi/real((p_glb + 1)*lcy, wp)
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[i, a, b, c, fi, fj, fk, ci, cj, ck, xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, &
+                            & bad, vr, vt, cr, ct]', firstprivate='[cyl, jcy, lcy, rot, ivr, ivt, dthc]')
+        do pz = 0, nz - 1
+            do py = 0, ny - 1
+                do px = 0, nx - 1
                     bad = .false.
                     do c = 0, rz - 1
                         do b = 0, ry - 1
                             do a = 0, rrat - 1
-                                fi = pi*rrat + a; fj = pj*ry + b; fk = pk*rz + c
+                                fi = px*rrat + a; fj = py*ry + b; fk = pz*rz + c
                                 if (.not. f_amr_cons_ok(fi, fj, fk, loc)) bad = .true.
                             end do
                         end do
                     end do
                     if (bad) then
-                        ci = il1 + pi - ox; cj = 0; ck = 0
-                        if (d2) cj = il2 + pj - oy
-                        if (d3) ck = il3 + pk - oz
+                        ci = il1 + px - ox; cj = 0; ck = 0
+                        if (d2) cj = il2 + py - oy
+                        if (d3) ck = il3 + pz - oz
+                    end if
+                    if (bad .and. amr_prolong == 2) then
                         do c = 0, rz - 1
                             do b = 0, ry - 1
                                 do a = 0, rrat - 1
-                                    fi = pi*rrat + a; fj = pj*ry + b; fk = pk*rz + c
+                                    fi = px*rrat + a; fj = py*ry + b; fk = pz*rz + c
                                     xix = (real(a, wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
                                     xiy = 0._wp; if (d2) xiy = (real(b, wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
+                                    if (d2 .and. cyl) xiy = f_amr_cyl_child_xi(jcy + il2 + py, b, rrat, lcy)
                                     xiz = 0._wp; if (d3) xiz = (real(c, wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
                                     $:GPU_LOOP(parallelism='[seq]')
-                                    do i = 1, sys_size
+                                    do i = 1, amr_nst
                                         if (skip_alpha .and. i >= advb .and. i <= adve) cycle
                                         if (chemistry .and. i >= spb .and. i <= spe) cycle
                                         u0 = real(qc(i)%sf(ci, cj, ck), wp)
@@ -542,6 +634,49 @@ contains
                                         end if
                                         amr_cons_st(fi, fj, fk, i, loc) = f_amr_lin(u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz)
                                     end do
+                                    if (rot) then
+                                        ! 3D cylindrical: the momentum pair is a vector (f_amr_cyl3_lin_fix)
+                                        cr = f_amr_cyl3_lin_fix(real(qc(ivr)%sf(ci, cj, ck - 1), wp), real(qc(ivr)%sf(ci, cj, &
+                                                                & ck), wp), real(qc(ivr)%sf(ci, cj, ck + 1), wp), &
+                                                                & real(qc(ivt)%sf(ci, cj, ck - 1), wp), real(qc(ivt)%sf(ci, cj, &
+                                                                & ck), wp), real(qc(ivt)%sf(ci, cj, ck + 1), wp), xiz, dthc, &
+                                                                & .false.)
+                                        ct = f_amr_cyl3_lin_fix(real(qc(ivr)%sf(ci, cj, ck - 1), wp), real(qc(ivr)%sf(ci, cj, &
+                                                                & ck), wp), real(qc(ivr)%sf(ci, cj, ck + 1), wp), &
+                                                                & real(qc(ivt)%sf(ci, cj, ck - 1), wp), real(qc(ivt)%sf(ci, cj, &
+                                                                & ck), wp), real(qc(ivt)%sf(ci, cj, ck + 1), wp), xiz, dthc, .true.)
+                                        amr_cons_st(fi, fj, fk, ivr, loc) = real(amr_cons_st(fi, fj, fk, ivr, loc), wp) + cr
+                                        amr_cons_st(fi, fj, fk, ivt, loc) = real(amr_cons_st(fi, fj, fk, ivt, loc), wp) + ct
+                                    end if
+                                end do
+                            end do
+                        end do
+                        bad = .false.
+                        do c = 0, rz - 1
+                            do b = 0, ry - 1
+                                do a = 0, rrat - 1
+                                    if (.not. f_amr_cons_ok(px*rrat + a, py*ry + b, pz*rz + c, loc)) bad = .true.
+                                end do
+                            end do
+                        end do
+                    end if
+                    if (bad) then
+                        do c = 0, rz - 1
+                            do b = 0, ry - 1
+                                do a = 0, rrat - 1
+                                    $:GPU_LOOP(parallelism='[seq]')
+                                    do i = 1, amr_nst
+                                        amr_cons_st(px*rrat + a, py*ry + b, pz*rz + c, i, loc) = real(qc(i)%sf(ci, cj, ck), wp)
+                                    end do
+                                    if (rot) then
+                                        ! the parent's momentum pair, turned into the child's basis
+                                        xiz = (real(c, wp) - real(rz - 1, wp)*0.5_wp)/real(rz, wp)
+                                        vr = real(qc(ivr)%sf(ci, cj, ck), wp); vt = real(qc(ivt)%sf(ci, cj, ck), wp)
+                                        amr_cons_st(px*rrat + a, py*ry + b, pz*rz + c, ivr, loc) = f_amr_cyl3_unturn(vr, vt, &
+                                                    & xiz*dthc, .false.)
+                                        amr_cons_st(px*rrat + a, py*ry + b, pz*rz + c, ivt, loc) = f_amr_cyl3_unturn(vr, vt, &
+                                                    & xiz*dthc, .true.)
+                                    end if
                                 end do
                             end do
                         end do
@@ -564,7 +699,7 @@ contains
 
         integer :: loc_cur  !< plain scalar for device routines (NVHPC -Minline)
 
-        do i = 1, sys_size
+        do i = 1, amr_nst
             ! Lagrangian bubbles: alphas sum to beta, not 1, so each alpha prolongs plainly
             if (num_fluids > 1 .and. (.not. bubbles_lagrange) .and. i >= eqn_idx%adv%beg .and. i <= eqn_idx%adv%end) cycle
             if (chemistry .and. i >= eqn_idx%species%beg .and. i <= eqn_idx%species%end) cycle  ! closure below
@@ -572,24 +707,27 @@ contains
             call s_prolong_one_var(amr_cg(i), loc_cur, i)
         end do
         loc_cur = amr_loc_of(amr_cur)
+        if (amr_cyl3) call s_prolong_cyl3_pair(amr_cg, loc_cur)
+        loc_cur = amr_loc_of(amr_cur)
         if (num_fluids > 1 .and. (.not. bubbles_lagrange)) call s_prolong_alphas_closure(amr_cg, loc_cur)
         loc_cur = amr_loc_of(amr_cur)
         if (chemistry) call s_prolong_species_closure(amr_cg, loc_cur)
-        if (amr_prolong == 2) call s_prolong_guard(amr_cg, loc_cur)
+        call s_prolong_guard(amr_cg, loc_cur)
 
     end subroutine s_interpolate_coarse_to_fine
 
     !> Sum-preserving volume-fraction prolongation (num_fluids > 1): fluids adv%beg..adv%end-1 are interpolated with minmod slopes
-    !! under a shared per-cell limiter switch and clamped to [0,1]; the last fluid closes alpha_n = 1 - sum(others). For >2 fluids
+    !! under a shared per-cell limiter switch and clamped to [0,1]; the last fluid takes its own fill plus what the clamps removed,
+    !! so the children keep the parent's sum and each fluid's children average to its parent when no clamp acts. For >2 fluids
     !! residual closure undershoot is handled by mpp_lim. Index mapping as s_prolong_one_var.
     impure subroutine s_prolong_alphas_closure(qc, loc)
 
-        type(scalar_field), dimension(sys_size), intent(in) :: qc
-        integer, intent(in)                                 :: loc
-        integer                                             :: fi, fj, fk, ci, cj, ck, ox, oy, oz, i
-        integer                                             :: rrat, mm, nn, pp, il1, il2, il3, advb, adve
-        real(wp)                                            :: xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, av, asum
-        logical                                             :: shx, shy, shz, d2, d3
+        type(scalar_field), dimension(amr_nst), intent(in) :: qc
+        integer, intent(in)                                :: loc
+        integer                                            :: fi, fj, fk, ci, cj, ck, ox, oy, oz, i
+        integer                                            :: rrat, mm, nn, pp, il1, il2, il3, advb, adve, jcy, lcy
+        real(wp)                                           :: xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, av, asum
+        logical                                            :: shx, shy, shz, d2, d3
 
         ! qc is the gathered patch amr_cg (patch-frame offset). Device kernel; the shared limiter switch is inlined.
 
@@ -597,6 +735,8 @@ contains
         rrat = amr_slots(amr_cur)%amr_ref_ratio
         mm = amr_slots(amr_cur)%m; nn = amr_slots(amr_cur)%n; pp = amr_slots(amr_cur)%p
         il1 = amr_isect_lo(1); il2 = amr_isect_lo(2); il3 = amr_isect_lo(3)
+        jcy = 0; lcy = 1
+        if (amr_cyl) call s_amr_cyl_parent_frame(amr_cur, f_amr_parent_block(amr_cur), jcy, lcy)
         d2 = n_glb > 0; d3 = p_glb > 0
         advb = eqn_idx%adv%beg; adve = eqn_idx%adv%end
         $:GPU_PARALLEL_LOOP(collapse=3, &
@@ -608,6 +748,7 @@ contains
                     xiz = 0._wp; if (d3) xiz = (real(mod(fk, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
                     cj = il2 + fj/rrat - oy; if (.not. d2) cj = 0
                     xiy = 0._wp; if (d2) xiy = (real(mod(fj, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
+                    if (d2 .and. amr_cyl) xiy = f_amr_cyl_child_xi(jcy + il2 + fj/rrat, mod(fj, rrat), rrat, lcy)
                     ci = il1 + fi/rrat - ox
                     xix = (real(mod(fi, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
                     ! shared per-cell limiter switch: per dim, slopes stay on only if no fluid's centered differences change
@@ -627,7 +768,7 @@ contains
                         end if
                     end do
                     asum = 0._wp
-                    do i = advb, adve - 1
+                    do i = advb, adve
                         u0 = real(qc(i)%sf(ci, cj, ck), wp)
                         xm = u0; xp = u0
                         if (shx) then
@@ -641,11 +782,14 @@ contains
                         if (shz) then
                             zm = real(qc(i)%sf(ci, cj, ck - 1), wp); zp = real(qc(i)%sf(ci, cj, ck + 1), wp)
                         end if
-                        av = min(max(f_amr_lin(u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz), 0._wp), 1._wp)
-                        amr_cons_st(fi, fj, fk, i, loc) = av
-                        asum = asum + av
+                        av = f_amr_lin(u0, xm, xp, ym, yp, zm, zp, xix, xiy, xiz)
+                        if (i < adve) then
+                            amr_cons_st(fi, fj, fk, i, loc) = min(max(av, 0._wp), 1._wp)
+                            asum = asum + av - real(amr_cons_st(fi, fj, fk, i, loc), wp)
+                        else
+                            amr_cons_st(fi, fj, fk, adve, loc) = av + asum
+                        end if
                     end do
-                    amr_cons_st(fi, fj, fk, adve, loc) = 1._wp - asum
                 end do
             end do
         end do
@@ -658,12 +802,12 @@ contains
     !! runs.
     impure subroutine s_prolong_species_closure(qc, loc)
 
-        type(scalar_field), dimension(sys_size), intent(in) :: qc
-        integer, intent(in)                                 :: loc
-        integer                                             :: fi, fj, fk, ci, cj, ck, ox, oy, oz, i
-        integer                                             :: rrat, mm, nn, pp, il1, il2, il3, spb, spe, cte
-        real(wp)                                            :: xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, av, rsum, rscale
-        logical                                             :: d2, d3
+        type(scalar_field), dimension(amr_nst), intent(in) :: qc
+        integer, intent(in)                                :: loc
+        integer                                            :: fi, fj, fk, ci, cj, ck, ox, oy, oz, i
+        integer                                            :: rrat, mm, nn, pp, il1, il2, il3, spb, spe, cte, jcy, lcy
+        real(wp)                                           :: xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, av, rsum, rscale
+        logical                                            :: d2, d3
 
         ! qc is the gathered patch amr_cg (patch-frame offset). Device kernel; the rescale reads only the thread's own cell.
 
@@ -671,6 +815,8 @@ contains
         rrat = amr_slots(amr_cur)%amr_ref_ratio
         mm = amr_slots(amr_cur)%m; nn = amr_slots(amr_cur)%n; pp = amr_slots(amr_cur)%p
         il1 = amr_isect_lo(1); il2 = amr_isect_lo(2); il3 = amr_isect_lo(3)
+        jcy = 0; lcy = 1
+        if (amr_cyl) call s_amr_cyl_parent_frame(amr_cur, f_amr_parent_block(amr_cur), jcy, lcy)
         d2 = n_glb > 0; d3 = p_glb > 0
         spb = eqn_idx%species%beg; spe = eqn_idx%species%end; cte = eqn_idx%cont%end
         $:GPU_PARALLEL_LOOP(collapse=3, private='[ci, cj, ck, xix, xiy, xiz, u0, xm, xp, ym, yp, zm, zp, av, rsum, rscale, i]')
@@ -681,6 +827,7 @@ contains
                     xiz = 0._wp; if (d3) xiz = (real(mod(fk, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
                     cj = il2 + fj/rrat - oy; if (.not. d2) cj = 0
                     xiy = 0._wp; if (d2) xiy = (real(mod(fj, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
+                    if (d2 .and. amr_cyl) xiy = f_amr_cyl_child_xi(jcy + il2 + fj/rrat, mod(fj, rrat), rrat, lcy)
                     ci = il1 + fi/rrat - ox
                     xix = (real(mod(fi, rrat), wp) - real(rrat - 1, wp)*0.5_wp)/real(rrat, wp)
                     rsum = 0._wp
@@ -713,14 +860,14 @@ contains
     !> Disblock prolongation. Guard: no-op unless amr.
     impure subroutine s_populate_amr_fine(q_cons_base)
 
-        type(scalar_field), dimension(sys_size), intent(inout) :: q_cons_base
-        integer                                                :: islot, kk, i
+        type(scalar_field), dimension(amr_nst), intent(inout) :: q_cons_base
+        integer                                               :: islot, kk, i
 
         if (.not. amr) return
         ! Prolong every block from its coarse patch, assembled by the level-1 fill wave (no coarse-ghost halo needed). Runs
         ! before s_initialize_gpu_vars and the wave packs from the device, so push the ICs first. All ranks enter the wave;
         ! only owners prolong.
-        do i = 1, sys_size
+        do i = 1, amr_nst
             $:GPU_UPDATE(device='[q_cons_base(i)%sf]')
         end do
         call s_amr_l1_fill_exchange(q_cons_base, .true.)
@@ -738,51 +885,75 @@ contains
 
     end subroutine s_populate_amr_fine
 
-    !> Build the static multi-level hierarchy (amr_regrid_int = 0): nest one level-2 block inside level-1 block 1 by a fixed
-    !! geometric inset, prolong the parent state into it and keep it persistent.
+    !> Build the static multi-level hierarchy (amr_regrid_int = 0): for each level 2..amr_max_level nest one block inside the
+    !! previous level's block (level 2 inside level-1 block 1) by a fixed geometric inset, prolong the parent state into it and keep
+    !! it persistent.
     impure subroutine s_amr_build_static_multilevel()
 
-        integer :: L2, n1, par, inset(3)
+        integer :: blk, par, lev, inset(3), ext(3), d, nglb(3)
+        logical :: lo_rest
 
         if (amr_max_level < 2) return
-        n1 = amr_num_blocks
-        if (n1 < 1) return
-        ! the static hierarchy nests one level-2 block; without pool room it would silently refine only to level 1, so abort
-        ! here (n1 is unknown at checker time). Replicated inputs: collective-safe.
-        if (n1 + 1 > amr_max_blocks) call s_mpi_abort('amr static multi-level (amr_max_level > 1, ' &
-            & // 'amr_regrid_int = 0): amr_max_blocks is too small to nest the level-2 block (need >= level-1 block count + 1); ' &
-            & // 'increase amr_max_blocks')
-        L2 = n1 + 1
+        if (amr_num_blocks < 1) return
+        nglb = [m_glb, n_glb, p_glb]
+        ! without pool room the static hierarchy would silently stop short of amr_max_level, so abort here (the level-1 block
+        ! count is unknown at checker time). Replicated inputs: collective-safe.
+        if (amr_num_blocks + amr_max_level - 1 > amr_max_blocks) call s_mpi_abort('amr static multi-level (amr_max_level > ' &
+            & // '1, amr_regrid_int = 0): amr_max_blocks is too small to nest one block per level (need >= level-1 block ' &
+            & // 'count + amr_max_level - 1); increase amr_max_blocks')
         par = 1
-        inset = merge(max((amr_region_hi_all(:,par) - amr_region_lo_all(:,par) + 1)/4, amr_cpat_mar), 0, amr_dim)
-        amr_region_lo_all(:,L2) = amr_region_lo_all(:,par) + inset
-        amr_region_hi_all(:,L2) = amr_region_hi_all(:,par) - inset
-        ! Guard the fixed-inset box against configs this builder cannot represent: (a) a level-1 block smaller than 2*inset
-        ! inverts the box; (b) a level-2 L0 extent > amr_maxc_fit/2 overruns the creg register (0:amr_maxc_fit-1) in the L2->L1
-        ! reflux capture. Replicated inputs: collective-safe.
-        if (any(amr_dim .and. amr_region_lo_all(:,L2) > amr_region_hi_all(:, &
-            & L2))) call s_mpi_abort('amr static multi-level: level-1 block 1 is too small to nest a level-2 block (the fixed ' &
-            & // 'inset inverts the box); enlarge the base amr block or reduce amr_cpat_mar')
-        if (any(amr_dim .and. amr_ref_ratio*(amr_region_hi_all(:,L2) - amr_region_lo_all(:, &
-            & L2) + 1) > amr_maxc_fit)) &
-            & call s_mpi_abort('amr static multi-level: the nested level-2 block exceeds the per-rank scratch cap ' &
-            & // '(2*L0-extent > amr_maxc_fit); static multi-level does not tile the level-2 block - use a smaller base amr ' &
-            & // 'block or the dynamic regrid path (amr_regrid_int > 0)')
-        amr_block_level(L2) = 2
-        amr_block_owner(L2) = amr_block_owner(par); amr_myblk_dirty = .true.
-        amr_num_blocks = L2; amr_num_levels = 2
-        call s_amr_reconcile_slots()
-        amr_cur = L2
-        call s_set_amr_fine_geometry(amr_region_lo_all(:,L2), amr_region_hi_all(:,L2))
-        call s_amr_reduce_xchg_flag()
-        ! the parent-fill wave assembles the L2 patch from the parent's fine array (all ranks enter; the owner prolongs in place)
-        call s_amr_parent_fill_exchange(2, .true.)
-        call s_amr_select_slot(L2)
-        if (amr_rank_owns_block) then
-            call s_amr_parent_fill_consume(L2, .true.)
-            call s_interpolate_coarse_to_fine()
-        end if
-        call s_amr_fill_wave_done()
+        do lev = 2, amr_max_level
+            blk = amr_num_blocks + 1
+            inset = merge(max((amr_region_hi_all(:,par) - amr_region_lo_all(:,par) + 1)/4, amr_cpat_mar), 0, amr_dim)
+            amr_region_lo_all(:,blk) = amr_region_lo_all(:,par) + inset
+            amr_region_hi_all(:,blk) = amr_region_hi_all(:,par) - inset
+            ! axisymmetric: a parent on the axis nests its child on the axis (s_amr_nest_window), shifted down at the same extent
+            if (amr_axis_bc /= 0 .and. amr_region_lo_all(2, par) == 0) then
+                amr_region_hi_all(2, blk) = amr_region_hi_all(2, blk) - inset(2)
+                amr_region_lo_all(2, blk) = 0
+            end if
+            ! likewise a parent on a domain face a block may touch (amr_dom_bc) nests its child on that face
+            do d = 1, num_dims
+                lo_rest = amr_dom_bc(d, 1) /= 0 .and. amr_region_lo_all(d, par) == 0
+                if (lo_rest) then
+                    amr_region_lo_all(d, blk) = 0; amr_region_hi_all(d, blk) = amr_region_hi_all(d, blk) - inset(d)
+                end if
+                if (amr_dom_bc(d, 2) /= 0 .and. amr_region_hi_all(d, par) == nglb(d)) then
+                    amr_region_hi_all(d, blk) = nglb(d)
+                    if (.not. lo_rest) amr_region_lo_all(d, blk) = amr_region_lo_all(d, blk) + inset(d)
+                end if
+            end do
+            ! Guard the fixed-inset box against configs this builder cannot represent: (a) a parent smaller than 2*inset inverts
+            ! the box; (b) an L0 extent > amr_maxc_fit/amr_ref_ratio**(lev-1) overruns the fine coordinate arrays and the creg
+            ! register (0:amr_maxc_fit-1) in the reflux capture into the parent. Replicated inputs: collective-safe.
+            ext = amr_region_hi_all(:,blk) - amr_region_lo_all(:,blk) + 1
+            if (any(amr_dim .and. ext < 1)) call s_mpi_abort('amr static multi-level: a block is too small to nest the next ' &
+                & // 'level (the fixed inset inverts the box); enlarge the base amr block, reduce amr_max_level or reduce ' &
+                & // 'amr_cpat_mar')
+            if (any(amr_dim .and. amr_ref_ratio**(lev - 1)*ext > amr_maxc_fit)) call s_mpi_abort('amr static multi-level: ' &
+                & // 'a nested block exceeds the per-rank scratch cap (amr_ref_ratio**(level-1)*L0-extent > amr_maxc_fit); ' &
+                & // 'static multi-level does not tile nested blocks - use a smaller base amr block or the dynamic regrid ' &
+                & // 'path (amr_regrid_int > 0)')
+            amr_block_level(blk) = lev
+            ! the nested regions, for tools that compare against them (amr_check --levels)
+            if (proc_rank == 0) print '(A,I0,A,3(1X,I0),A,3(1X,I0))', ' [amr] static block level ', lev, ': lo', &
+                & amr_region_lo_all(:,blk), ' hi', amr_region_hi_all(:,blk)
+            amr_block_owner(blk) = amr_block_owner(par); amr_myblk_dirty = .true.
+            amr_num_blocks = blk; amr_num_levels = lev
+            call s_amr_reconcile_slots()
+            amr_cur = blk
+            call s_set_amr_fine_geometry(amr_region_lo_all(:,blk), amr_region_hi_all(:,blk))
+            call s_amr_reduce_xchg_flag()
+            ! the parent-fill wave assembles the patch from the parent's fine array (all ranks enter; the owner prolongs in place)
+            call s_amr_parent_fill_exchange(lev, .true.)
+            call s_amr_select_slot(blk)
+            if (amr_rank_owns_block) then
+                call s_amr_parent_fill_consume(blk, .true.)
+                call s_interpolate_coarse_to_fine()
+            end if
+            call s_amr_fill_wave_done()
+            par = blk
+        end do
         call s_amr_select_slot(1)
 
     end subroutine s_amr_build_static_multilevel
@@ -832,9 +1003,9 @@ contains
     !! has no peers. Within a level the covered targets are disjoint.
     impure subroutine s_amr_restrict_wave(coarse_tgt, dt_reflux)
 
-        type(scalar_field), dimension(sys_size), intent(inout) :: coarse_tgt
-        real(wp), intent(in)                                   :: dt_reflux
-        integer                                                :: lev
+        type(scalar_field), dimension(amr_nst), intent(inout) :: coarse_tgt
+        real(wp), intent(in)                                  :: dt_reflux
+        integer                                               :: lev
 
         call s_amr_refresh_lists()
         ! under subcycling the levels >= 2 were synced after each of their parent's substeps
@@ -854,8 +1025,8 @@ contains
     !! step's fold (phase-change relaxation).
     impure subroutine s_amr_restrict_fold(coarse_tgt)
 
-        type(scalar_field), dimension(sys_size), intent(inout) :: coarse_tgt
-        integer                                                :: lev
+        type(scalar_field), dimension(amr_nst), intent(inout) :: coarse_tgt
+        integer                                               :: lev
 
         call s_amr_refresh_lists()
         call s_phase_tic(PH_RESTR)
@@ -875,7 +1046,7 @@ contains
 
         integer, intent(in) :: lev
         integer             :: h_bl_1, h_bl_2, h_bl_3, h_ploc, h_cloc  !< plain scalars for device routines (NVHPC -Minline)
-        integer             :: k, pblk, cowner, powner, rr, idx, lo, hi, kk
+        integer             :: k, pblk, cowner, powner, rr, idx, lo, hi, kk, jcy, lcy
         integer             :: plo(3), phi(3), bl(3), bh(3)
 
         rr = amr_ref_ratio
@@ -893,12 +1064,13 @@ contains
             powner = amr_block_owner(pblk)
             call s_amr_parent_foot(k, pblk, plo, phi)
             if (any(plo > phi)) cycle
+            call s_amr_cyl_parent_frame(k, pblk, jcy, lcy)
             if (cowner == powner) then
                 h_ploc = amr_loc_of(pblk); h_cloc = amr_loc_of(k)
-                call s_amr_restrict_device_st(h_ploc, h_cloc, plo, phi, plo, rr, 0, 0, 0)
+                call s_amr_restrict_device_st(h_ploc, h_cloc, plo, phi, plo, rr, jcy, lcy, 0, 0, 0)
                 cycle
             end if
-            call s_amr_wave_add(amr_wsend, powner, k, plo, phi, sys_size*product(phi - plo + 1))
+            call s_amr_wave_add(amr_wsend, powner, k, plo, phi, amr_nst*product(phi - plo + 1))
         end do
         call s_amr_wave_close(amr_wsend, amr_fw_sq, amr_fw_dev)
         ! receive side: level-lev children of my parents that another rank owns
@@ -911,7 +1083,7 @@ contains
             if (cowner == powner .or. proc_rank /= powner) cycle
             call s_amr_parent_foot(k, pblk, plo, phi)
             if (any(plo > phi)) cycle
-            call s_amr_wave_add(amr_wrecv, cowner, k, plo, phi, sys_size*product(phi - plo + 1))
+            call s_amr_wave_add(amr_wrecv, cowner, k, plo, phi, amr_nst*product(phi - plo + 1))
         end do
         call s_amr_wave_close(amr_wrecv, amr_fw_rq, amr_fw_dev)
         if (amr_wsend%np + amr_wrecv%np == 0) return
@@ -919,7 +1091,8 @@ contains
         do idx = 1, amr_wsend%nx
             call s_amr_wave_slice(amr_wsend, idx, lo, hi)
             bl = amr_wsend%bl(:,idx); bh = amr_wsend%bh(:,idx); h_cloc = amr_loc_of(amr_wsend%blk(idx))
-            call s_amr_restrict_device_wire(amr_fw_sq(lo:hi), h_cloc, bl, bh, bl, rr)
+            call s_amr_cyl_parent_frame(amr_wsend%blk(idx), amr_parent_blk(amr_wsend%blk(idx)), jcy, lcy)
+            call s_amr_restrict_device_wire(amr_fw_sq(lo:hi), h_cloc, bl, bh, bl, rr, jcy, lcy)
         end do
         call s_amr_wave_send(amr_wave, amr_wsend, amr_fw_sq, amr_fw_dev)
         call s_amr_wave_wait(amr_wave)
@@ -941,9 +1114,9 @@ contains
     !! region(k) over level-1 blocks I do not own) equals the sender's list membership.
     impure subroutine s_amr_restrict_l1_wave(coarse_tgt)
 
-        type(scalar_field), dimension(sys_size), intent(inout) :: coarse_tgt
-        integer                                                :: k, owner, rr, idx, r, lo, hi, o1, o2, o3, cur, kk
-        integer                                                :: rlo(3), rhi(3), ilo(3), ihi(3), milo(3), mihi(3), bl(3), bh(3)
+        type(scalar_field), dimension(amr_nst), intent(inout) :: coarse_tgt
+        integer                                               :: k, owner, rr, idx, r, lo, hi, o1, o2, o3, cur, kk
+        integer                                               :: rlo(3), rhi(3), ilo(3), ihi(3), milo(3), mihi(3), bl(3), bh(3)
 
         call s_amr_wave_open(amr_wave, amr_band_restrict_l1)
         o1 = amr_sidx(1); o2 = amr_sidx(2); o3 = amr_sidx(3)
@@ -963,7 +1136,7 @@ contains
                 call s_amr_rank_interior(r, ilo, ihi)
                 call s_amr_box_isect(rlo, rhi, ilo, ihi, bl, bh)
                 if (any(bl > bh)) cycle
-                call s_amr_wave_add(amr_wsend, r, k, bl, bh, sys_size*product(bh - bl + 1))
+                call s_amr_wave_add(amr_wsend, r, k, bl, bh, amr_nst*product(bh - bl + 1))
             end do
         end do
         call s_amr_wave_close(amr_wsend, amr_fw_sq, amr_fw_dev)
@@ -975,7 +1148,7 @@ contains
             owner = amr_block_owner(k)
             call s_amr_region_box(k, rlo, rhi)
             call s_amr_box_isect(rlo, rhi, milo, mihi, bl, bh)
-            call s_amr_wave_add(amr_wrecv, owner, k, bl, bh, sys_size*product(bh - bl + 1))
+            call s_amr_wave_add(amr_wrecv, owner, k, bl, bh, amr_nst*product(bh - bl + 1))
         end do
         call s_amr_wave_close(amr_wrecv, amr_fw_rq, amr_fw_dev)
         call s_amr_wave_post(amr_wave, amr_wrecv, amr_fw_rq, amr_fw_dev)
@@ -987,9 +1160,9 @@ contains
     !! each over slab rows.
     impure subroutine s_amr_restrict_l1_batched(coarse_tgt, milo, mihi)
 
-        type(scalar_field), dimension(sys_size), intent(inout) :: coarse_tgt
-        integer, intent(in)                                    :: milo(3), mihi(3)
-        integer                                                :: k, kk, t, rlo(3), rhi(3), bl(3), bh(3)
+        type(scalar_field), dimension(amr_nst), intent(inout) :: coarse_tgt
+        integer, intent(in)                                   :: milo(3), mihi(3)
+        integer                                               :: k, kk, t, rlo(3), rhi(3), bl(3), bh(3)
 
         call s_amr_refresh_my_blocks()
         do kk = 1, amr_n_my
@@ -1056,8 +1229,8 @@ contains
     impure subroutine s_amr_reflux_to_parent(dt_reflux)
 
         real(wp), intent(in) :: dt_reflux
-        integer              :: pblk, d, olo(3), ohi(3), glo(3), ghi(3), woff(3), plo(3), phi(3)
-        real(wp)             :: w_lo(3), w_hi(3), mlo(3), mhi(3)
+        integer              :: pblk, d, olo(3), ohi(3), glo(3), ghi(3), woff(3), plo(3), phi(3), jcy, lcy
+        real(wp)             :: w_lo(3), w_hi(3), mlo(3), mhi(3), mlo_e(3), mhi_e(3)
         integer              :: loc_pblk  !< plain scalar for device routines (NVHPC -Minline)
 
         call s_amr_refresh_lists()  ! caches the parent (f_amr_parent_block is a global scan)
@@ -1085,10 +1258,24 @@ contains
                 if (w_hi(${D}$) /= 0._wp) mhi(${D}$) = amr_slots(pblk)%d${X}$(ohi(${D}$))
             end if
         #:endfor
+        mlo_e = mlo; mhi_e = mhi
+        ! axisymmetric radial faces: a face flux F enters the outside cell's (r F) divergence as r_face*F/(r_cell*dr)
+        if (amr_cyl) then
+            associate (yc => amr_slots(pblk)%y_cc, yb => amr_slots(pblk)%y_cb)
+                if (w_lo(2) /= 0._wp) mlo_e(2) = mlo(2)*yc(olo(2))/yb(olo(2))
+                if (w_hi(2) /= 0._wp) mhi_e(2) = mhi(2)*yc(ohi(2))/yb(ohi(2) - 1)
+            end associate
+        end if
         loc_pblk = amr_loc_of(pblk)
         call s_amr_br_load_faces(loc_pblk, olo, ohi, glo, ghi, woff, w_lo, w_hi)
+        jcy = 0; lcy = 1
+        if (amr_cyl) then
+            call s_amr_cyl_parent_frame(amr_cur, pblk, jcy, lcy)
+            jcy = jcy + woff(2)
+        end if
+        call s_amr_cap_spread_faces(amr_reg_cur, glo, ghi, w_lo, w_hi, jcy, lcy)
         call s_amr_reflux_apply_faces(amr_cons_br, amr_reg_cur, amr_ref_ratio, dt_reflux, olo, ohi, glo, ghi, woff, w_lo, w_hi, &
-                                      & mlo, mhi)
+                                      & mlo, mhi, mlo_e, mhi_e)
         loc_pblk = amr_loc_of(pblk)
         call s_amr_br_store_faces(loc_pblk, olo, ohi, glo, ghi, woff, w_lo, w_hi)
 
@@ -1100,37 +1287,62 @@ contains
     !! Never push the whole coarse array to the device.
     #:for SFX in ['st', 'wire']
         #:set OARGS = '' if SFX == 'wire' else ', o1, o2, o3'
-        impure subroutine s_amr_restrict_device_${SFX}$(${ {'st': 'ctloc', 'wire': 'buf'}[SFX] }$, loc, bl, bh, rlo, rr${OARGS}$)
+        impure subroutine s_amr_restrict_device_${SFX}$(${ {'st': 'ctloc', 'wire': 'buf'}[SFX] }$, loc, bl, bh, rlo, rr, jcy, &
+            & lcy${OARGS}$)
 
             #:if SFX == 'st'
                 integer, intent(in) :: ctloc
             #:else
                 real(wp), intent(inout), contiguous :: buf(:)
             #:endif
-            integer, intent(in) :: loc, bl(3), bh(3), rlo(3), rr${OARGS}$
-            integer             :: i, ci, cj, ck, fi0, fj0, fk0, ddi, ddj, ddk, dj_hi, dk_hi, nchild
-            integer             :: bl1, bl2, bl3, bh1, bh2, bh3, rl1, rl2, rl3, n1, n2, n3
-            real(wp)            :: acc
+            integer, intent(in) :: loc, bl(3), bh(3), rlo(3), rr, jcy, lcy${OARGS}$  !< jcy, lcy: s_amr_cyl_parent_frame
+            integer :: i, ci, cj, ck, fi0, fj0, fk0, ddi, ddj, ddk, dj_hi, dk_hi, nchild
+            integer :: bl1, bl2, bl3, bh1, bh2, bh3, rl1, rl2, rl3, n1, n2, n3
+            real(wp) :: acc, wy
+            logical :: cyl
+            integer :: ip, ivr, ivt  !< 3D cylindrical: the children's (r, theta) momentum pair turned into the parent's basis
+            real(wp) :: sg, dthc, cdk, sdk
+            logical :: rot
 
             bl1 = bl(1); bl2 = bl(2); bl3 = bl(3); bh1 = bh(1); bh2 = bh(2); bh3 = bh(3)
             rl1 = rlo(1); rl2 = rlo(2); rl3 = rlo(3)
             n1 = bh1 - bl1 + 1; n2 = bh2 - bl2 + 1; n3 = bh3 - bl3 + 1
             dj_hi = merge(rr - 1, 0, amr_dim(2)); dk_hi = merge(rr - 1, 0, amr_dim(3)); nchild = rr**num_dims
+            cyl = amr_cyl
+            rot = amr_cyl3; ivr = eqn_idx%mom%beg + 1; ivt = eqn_idx%mom%end; dthc = 2._wp*pi/real((p_glb + 1)*lcy, wp)
             #:if SFX == 'wire'
-                $:GPU_PARALLEL_LOOP(collapse=4, private='[fi0, fj0, fk0, ddi, ddj, ddk, acc]', copyout='[buf]')
+                $:GPU_PARALLEL_LOOP(collapse=4, private='[fi0, fj0, fk0, ddi, ddj, ddk, acc, wy, ip, sg, cdk, sdk]', &
+                                    & copyout='[buf]', firstprivate='[cyl, jcy, lcy, rot, ivr, ivt, dthc]')
             #:else
-                $:GPU_PARALLEL_LOOP(collapse=4, private='[fi0, fj0, fk0, ddi, ddj, ddk, acc]')
+                $:GPU_PARALLEL_LOOP(collapse=4, private='[fi0, fj0, fk0, ddi, ddj, ddk, acc, wy, ip, sg, cdk, sdk]', &
+                                    & firstprivate='[cyl, jcy, lcy, rot, ivr, ivt, dthc]')
             #:endif
-            do i = 1, sys_size
+            do i = 1, amr_nst
                 do ck = bl3, bh3
                     do cj = bl2, bh2
                         do ci = bl1, bh1
                             fi0 = (ci - rl1)*rr; fj0 = (cj - rl2)*rr; fk0 = (ck - rl3)*rr
                             acc = 0._wp
+                            ip = i; sg = 0._wp
+                            if (rot .and. i == ivr) then; ip = ivt; sg = -1._wp; end if
+                            if (rot .and. i == ivt) then; ip = ivr; sg = 1._wp; end if
                             do ddk = 0, dk_hi
+                                if (sg /= 0._wp) then
+                                    cdk = 1._wp  ! the child's pair in the parent's basis, as f_amr_cyl3_turn
+                                    sdk = sg*tan(0.5_wp*(real(ddk, wp) - 0.5_wp*real(dk_hi, wp))/real(dk_hi + 1, wp)*dthc)
+                                end if
                                 do ddj = 0, dj_hi
+                                    ! axisymmetric: volume-weighted, the child's r*dr over the mean child's
+                                    wy = 1._wp
+                                    if (cyl) wy = f_amr_cyl_child_w(jcy + cj, ddj, rr, lcy)
                                     do ddi = 0, rr - 1
-                                        acc = acc + real(amr_cons_st(fi0 + ddi, fj0 + ddj, fk0 + ddk, i, loc), wp)
+                                        if (sg /= 0._wp) then
+                                            acc = acc + wy*(cdk*real(amr_cons_st(fi0 + ddi, fj0 + ddj, fk0 + ddk, i, loc), &
+                                                            & wp) + sdk*real(amr_cons_st(fi0 + ddi, fj0 + ddj, fk0 + ddk, ip, &
+                                                            & loc), wp))
+                                        else
+                                            acc = acc + wy*real(amr_cons_st(fi0 + ddi, fj0 + ddj, fk0 + ddk, i, loc), wp)
+                                        end if
                                     end do
                                 end do
                             end do

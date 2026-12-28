@@ -27,6 +27,7 @@ from ..gpu_diagnostics import (
 )
 from ..packer import packer
 from ..packer import tol as packtol
+from ..packer.pack import PackEntry
 from ..params.namelist_parser import get_fortran_constants
 from ..printer import cons
 from ..state import ARG
@@ -62,110 +63,122 @@ class TestTimeoutError(MFCException):
 # with x/y/z_centroid at fields 17:19.
 _NFIELDS_PER_IB = get_fortran_constants().get("ib_state_nfields", 22)  # the constant is missing when src/ is unavailable
 _CENTROID_SLICE = slice(16, 19)
+_RADIUS_FIELD = 19
+
+# el_<kind>_0.dat record layout, written by s_write_el_state_0_file in src/pre_process/m_data_output.fpp:
+# x y z u v w radius, plus the interface velocity for bubbles.
+_NFIELDS_PER_EL = {"bubbles": 8, "particles": 7}
+_EL_RADIUS_FIELD = 6
 
 
-def _read_ib_state_records(filepath: str, single: bool):
+def _read_state_records(filepath: str, single: bool, nfields: int):
     if not os.path.isfile(filepath):
-        raise MFCException(f"Expected IB state file does not exist: {filepath}")
+        raise MFCException(f"Expected state file does not exist: {filepath}")
 
-    # ib_buf is real(wp) written with mpi_p, so the on-disk field width follows the build's working
-    # precision. wp is single only under --single (--mixed keeps wp double, narrowing only stp), so this
-    # keys off the build flag alone, not the case's `precision` (which selects database output format).
+    # Records are real(wp), so the on-disk field width follows the build's working precision. wp is
+    # single only under --single (--mixed keeps wp double, narrowing only stp), so this keys off the
+    # build flag alone, not the case's `precision` (which selects database output format).
     field_size = 4 if single else 8
-    fmt = "<" + ("f" if single else "d") * _NFIELDS_PER_IB
-    record_size = _NFIELDS_PER_IB * field_size
+    fmt = "<" + ("f" if single else "d") * nfields
+    record_size = nfields * field_size
 
     with open(filepath, "rb") as state_file:
         data = state_file.read()
 
     if len(data) % record_size != 0:
-        raise MFCException(f"IB state file size is not a multiple of one IB record: {filepath}")
+        raise MFCException(f"State file size is not a multiple of one {nfields}-field record: {filepath}")
 
     return [struct.unpack(fmt, data[offset : offset + record_size]) for offset in range(0, len(data), record_size)]
 
 
-def _assert_particle_cloud_non_overlap(case: TestCase, cloud_idx: int, records, start: int, count: int, tol: float):
-    radius = case.params[f"particle_cloud({cloud_idx})%radius"]
-    min_spacing = case.params.get(f"particle_cloud({cloud_idx})%min_spacing", 0.0)
-    min_dist = 2.0 * radius + min_spacing
+def _assert_particle_cloud_centres(case: TestCase, cloud_idx: int, centres, radii, num_dims: int, tolerance: float, source: str):
+    """Check one cloud's centres against its region and its pair spacing (the sum of radii plus min_spacing)."""
+    prefix = f"particle_cloud({cloud_idx})%"
+    geometry = case.params.get(f"{prefix}cloud_geometry", 1)
+    packing_method = case.params.get(f"{prefix}packing_method", 1)
+    centroid = [case.params.get(f"{prefix}{axis}_centroid", 0.0) for axis in "xyz"]
 
-    for i in range(start, start + count):
-        xi, yi, zi = records[i][_CENTROID_SLICE]
-        for j in range(i + 1, start + count):
-            xj, yj, zj = records[j][_CENTROID_SLICE]
-            dist = math.sqrt((xi - xj) ** 2 + (yi - yj) ** 2 + (zi - zj) ** 2)
-            if dist < min_dist - tol:
-                raise MFCException(f"particle_cloud({cloud_idx}) particles overlap in ib_state_0.dat")
+    # lattice sites can fall past the box (issue #1730), so only rejection packing is bounds-checked
+    if geometry == 1 and packing_method == 1:
+        half_lengths = [case.params.get(f"{prefix}length_{axis}", 0.0) / 2.0 for axis in "xyz"]
+        for centre in centres:
+            if any(abs(centre[axis] - centroid[axis]) > half_lengths[axis] + tolerance for axis in range(num_dims)):
+                raise MFCException(f"particle_cloud({cloud_idx}) box particle lies outside its cloud bounds in {source}")
+    elif geometry == 20:  # hemisphere shell, flat face normal to y in 2D and z in 3D
+        shell_inner_radius = case.params[f"{prefix}shell_inner_radius"]
+        shell_outer_radius = case.params[f"{prefix}shell_outer_radius"]
+        for centre in centres:
+            radial_distance = math.dist(centre[:num_dims], centroid[:num_dims])
+            if radial_distance < shell_inner_radius - tolerance or radial_distance > shell_outer_radius + tolerance:
+                raise MFCException(f"particle_cloud({cloud_idx}) shell particle centre lies outside the shell radii in {source}")
+            if centre[num_dims - 1] - centroid[num_dims - 1] < -tolerance:
+                raise MFCException(f"particle_cloud({cloud_idx}) shell particle centre lies behind the flat face in {source}")
+
+    # file clouds take their centres as given
+    if packing_method == 3:
+        return
+    min_spacing = case.params.get(f"{prefix}min_spacing", 0.0)
+    for i, centre in enumerate(centres):
+        for j in range(i + 1, len(centres)):
+            if math.dist(centre, centres[j]) < radii[i] + radii[j] + min_spacing - tolerance:
+                raise MFCException(f"particle_cloud({cloud_idx}) particles overlap in {source}")
+
+
+def _assert_particle_clouds(case: TestCase, particle_type: int, centres, radii, source: str):
+    """Walk the clouds of one particle_type in generation order, checking each one's slice of centres."""
+    # single precision carries ~1e-7 absolute error at O(1) coordinates
+    tolerance = 1.0e-6 if ARG("single") else 1.0e-12
+    num_dims = 3 if (case.params.get("p", 0) or 0) > 0 else 2 if (case.params.get("n", 0) or 0) > 0 else 1
+    start = 0
+    for cloud_idx in range(1, (case.params.get("num_particle_clouds", 0) or 0) + 1):
+        if case.params.get(f"particle_cloud({cloud_idx})%particle_type", 1) != particle_type:
+            continue
+        count = case.params.get(f"particle_cloud({cloud_idx})%num_particles", 0) or 0
+        if start + count > len(centres):
+            raise MFCException(f"particle_cloud({cloud_idx}) expected {count} particles in {source}, found {len(centres) - start}")
+        _assert_particle_cloud_centres(case, cloud_idx, centres[start : start + count], radii[start : start + count], num_dims, tolerance, source)
+        start += count
 
 
 def _assert_particle_cloud_ib_state(case: TestCase):
-    num_particle_clouds = case.params.get("num_particle_clouds", 0) or 0
-    if num_particle_clouds <= 0 or case.params.get("ib_state_wrt", "F") != "T":
+    if (case.params.get("num_particle_clouds", 0) or 0) <= 0 or case.params.get("ib_state_wrt", "F") != "T":
         return
     # file_per_process writes a different path and record layout (per-rank files with leading
     # num_local_ibs / gbl_patch_id integers); this reader only handles the single-file layout.
     if case.params.get("file_per_process", "F") == "T":
         return
 
-    single = ARG("single")
-    # Single precision carries ~1e-7 absolute error at O(1) coordinates, four orders past a 1e-12 slack, so
-    # scale the geometric tolerance with the working precision to avoid spurious single/CI failures.
-    tol = 1.0e-6 if single else 1.0e-12
-    records = _read_ib_state_records(os.path.join(case.get_dirpath(), "restart_data", "ib_state_0.dat"), single)
-    start = case.params.get("num_ibs", 0) or 0
-    num_dims = 3 if (case.params.get("p", 0) or 0) > 0 else 2 if (case.params.get("n", 0) or 0) > 0 else 1
+    records = _read_state_records(os.path.join(case.get_dirpath(), "restart_data", "ib_state_0.dat"), ARG("single"), _NFIELDS_PER_IB)
+    cloud_records = records[case.params.get("num_ibs", 0) or 0 :]
+    _assert_particle_clouds(case, 1, [record[_CENTROID_SLICE] for record in cloud_records], [record[_RADIUS_FIELD] for record in cloud_records], "ib_state_0.dat")
 
-    for cloud_idx in range(1, num_particle_clouds + 1):
-        geometry = case.params.get(f"particle_cloud({cloud_idx})%cloud_geometry", 1)
-        packing_method = case.params.get(f"particle_cloud({cloud_idx})%packing_method", 1)
-        count = case.params.get(f"particle_cloud({cloud_idx})%num_particles", 0) or 0
-        radius = case.params[f"particle_cloud({cloud_idx})%radius"]
-        records_end = start + count
-        if records_end > len(records):
-            raise MFCException(f"particle_cloud({cloud_idx}) expected {count} IB state records, found {len(records) - start}")
 
-        # Box containment only holds for rejection sampling; lattice packing can place sites past the
-        # requested region (issue #1730), so the bounds assertion is gated on packing_method == 1.
-        if geometry == 1 and packing_method == 1:
-            xc = case.params[f"particle_cloud({cloud_idx})%x_centroid"]
-            yc = case.params.get(f"particle_cloud({cloud_idx})%y_centroid", 0.0)
-            zc = case.params.get(f"particle_cloud({cloud_idx})%z_centroid", 0.0)
-            lx = case.params[f"particle_cloud({cloud_idx})%length_x"]
-            ly = case.params.get(f"particle_cloud({cloud_idx})%length_y", 0.0)
-            lz = case.params.get(f"particle_cloud({cloud_idx})%length_z", 0.0)
-            bounds = [(xc - lx / 2.0, xc + lx / 2.0), (yc - ly / 2.0, yc + ly / 2.0), (zc - lz / 2.0, zc + lz / 2.0)]
-            for record in records[start:records_end]:
-                for axis, coord in enumerate(record[_CENTROID_SLICE]):
-                    if axis >= num_dims:
-                        continue
-                    lo, hi = bounds[axis]
-                    if coord < lo - tol or coord > hi + tol:
-                        raise MFCException(f"particle_cloud({cloud_idx}) box particle lies outside its cloud bounds in ib_state_0.dat")
-        elif geometry == 2:
-            xc = case.params[f"particle_cloud({cloud_idx})%x_centroid"]
-            yc = case.params.get(f"particle_cloud({cloud_idx})%y_centroid", 0.0)
-            zc = case.params.get(f"particle_cloud({cloud_idx})%z_centroid", 0.0)
-            r_inner = case.params[f"particle_cloud({cloud_idx})%shell_inner_radius"] + radius
-            r_outer = case.params[f"particle_cloud({cloud_idx})%shell_outer_radius"] - radius
-            for record in records[start:records_end]:
-                x, y, z = record[_CENTROID_SLICE]
-                if num_dims < 3:
-                    radial_dist = math.sqrt((x - xc) ** 2 + (y - yc) ** 2)
-                    plane_coord = y - yc
-                else:
-                    radial_dist = math.sqrt((x - xc) ** 2 + (y - yc) ** 2 + (z - zc) ** 2)
-                    plane_coord = z - zc
-                if radial_dist < r_inner - tol or radial_dist > r_outer + tol:
-                    raise MFCException(f"particle_cloud({cloud_idx}) shell particle violates radial clearance in ib_state_0.dat")
-                if plane_coord < radius - tol:
-                    raise MFCException(f"particle_cloud({cloud_idx}) shell particle violates flat-plane clearance in ib_state_0.dat")
+def _assert_particle_cloud_el_state(case: TestCase):
+    num_particle_clouds = case.params.get("num_particle_clouds", 0) or 0
+    el_kind, el_type = ("bubbles", 2) if case.params.get("bubbles_lagrange", "F") == "T" else ("particles", 3)
+    if not any(case.params.get(f"particle_cloud({i})%particle_type", 1) == el_type for i in range(1, num_particle_clouds + 1)):
+        return
 
-        _assert_particle_cloud_non_overlap(case, cloud_idx, records, start, count, tol)
-        start = records_end
+    filename = f"el_{el_kind}_0.dat"
+    rows = _read_state_records(os.path.join(case.get_dirpath(), "restart_data", filename), ARG("single"), _NFIELDS_PER_EL[el_kind])
+    _assert_particle_clouds(case, el_type, [tuple(row[:3]) for row in rows], [row[_EL_RADIUS_FIELD] for row in rows], filename)
 
 
 _CONS_FILE = re.compile(r"D/cons\.(\d+)\.(\d+)\.(\d+)\.dat")
 _CLEANUP_REPORT = re.compile(r"Species cleanup at step (\d+)(?:, AMR level \d+)?: (\d+) cell cleanings, sum \|d rho\| =\s*(\S+)")
+
+
+_SURFACE_SOLVE_REPORT = re.compile(r"Immersed-boundary surface chemistry: .*")
+
+
+def _assert_surface_energy_solve(case: TestCase, stdout: str):
+    """A thermal_bc = 2 surface whose energy balance has a root must solve at every ghost point: the run-end report of
+    non-converged or ill-posed (zero-distance) surface solves, which fall back to an inert wall, fails the case."""
+    if not any(key.endswith("%thermal_bc") and int(val) == 2 for key, val in case.params.items()):
+        return
+    report = _SURFACE_SOLVE_REPORT.search(stdout)
+    if report:
+        raise MFCException(f"thermal_bc = 2 surface solve fell back to an inert wall: {report.group(0)}")
 
 
 def _assert_species_bounds(case: TestCase, pack, stdout: str, single: bool = False):
@@ -238,26 +251,35 @@ def case_filter_labels(case, include_chemistry: bool = False) -> typing.Set[str]
     return check
 
 
+def _is_uuid(term):
+    return len(term) == 8 and all(c in "0123456789abcdefABCDEF" for c in term)
+
+
+def _truncate(trace: str, width: int = 50) -> str:
+    return trace if len(trace) <= width else trace[: width - 3] + "..."
+
+
 def _filter_only(cases, skipped_cases):
     """Filter cases by --only terms using AND for labels, OR for UUIDs.
 
-    Labels (non-UUID terms): case must match ALL labels (AND logic).
+    Matching is case-insensitive.
+    Labels (non-UUID terms): case must match ALL labels (AND logic); a label written "!L" must not match.
     UUIDs (8-char hex terms): case must match ANY UUID (OR logic).
     Mixed: keep case if all labels match OR any UUID matches.
     """
 
-    def is_uuid(term):
-        return len(term) == 8 and all(c in "0123456789abcdefABCDEF" for c in term)
+    uuids = [t for t in ARG("only") if _is_uuid(t)]
+    labels = [t for t in ARG("only") if not _is_uuid(t)]
 
-    uuids = [t for t in ARG("only") if is_uuid(t)]
-    labels = [t for t in ARG("only") if not is_uuid(t)]
+    labels = [t.lower() for t in labels]
+    uuids = [u.lower() for u in uuids]
 
-    include_chemistry = "Chemistry" in labels
+    include_chemistry = "chemistry" in labels
 
     for case in cases[:]:
-        check = case_filter_labels(case, include_chemistry)
+        check = {c.lower() for c in case_filter_labels(case, include_chemistry)}
 
-        label_ok = all(label in check for label in labels) if labels else True
+        label_ok = all((label[1:] not in check) if label.startswith("!") else (label in check) for label in labels) if labels else True
         uuid_ok = any(u in check for u in uuids) if uuids else True
 
         if labels and uuids:
@@ -320,20 +342,20 @@ def __filter(cases_) -> typing.Tuple[typing.List[TestCase], typing.List[TestCase
     skipped_cases = []
 
     # Check "--from" and "--to" exist and are in the right order
-    bFoundFrom, bFoundTo = (False, False)
+    found_from, found_to = (False, False)
     from_i = -1
     for i, case in enumerate(cases):
         if case.get_uuid() == ARG("from"):
             from_i = i
-            bFoundFrom = True
+            found_from = True
             # Do not "continue" because "--to" might be the same as "--from"
-        if bFoundFrom and case.get_uuid() == ARG("to"):
+        if found_from and case.get_uuid() == ARG("to"):
             cases = cases[from_i : i + 1]
             skipped_cases = [case for case in cases_ if case not in cases]
-            bFoundTo = True
+            found_to = True
             break
 
-    if not bFoundTo:
+    if not found_to:
         raise MFCException("Testing: Your specified range [--from,--to] is incorrect. Please ensure both IDs exist and are in the correct order.")
 
     if len(ARG("only")) > 0:
@@ -343,20 +365,16 @@ def __filter(cases_) -> typing.Tuple[typing.List[TestCase], typing.List[TestCase
             raise MFCException(f"--only filter matched zero test cases. Specified: {ARG('only')}. Check that UUIDs/names are valid.")
 
     # Convergence cases are slow (multiple resolutions × MPI ranks). Skip
-    # unless the user explicitly opted in via --only "Convergence" or a
+    # unless the user explicitly opted in via --only "Convergence" (any case) or a
     # specific convergence UUID. A label like --only "2D" must not
     # accidentally pull in "Convergence -> 2D -> ..." cases.
     if not ARG("list"):
-
-        def is_uuid(term):
-            return len(term) == 8 and all(c in "0123456789abcdefABCDEF" for c in term)
-
         only_terms = ARG("only")
-        only_labels = [t for t in only_terms if not is_uuid(t)]
-        only_uuids = [t for t in only_terms if is_uuid(t)]
+        only_labels = [t for t in only_terms if not _is_uuid(t)]
+        only_uuids = [t for t in only_terms if _is_uuid(t)]
 
         convergence_uuids = {c.get_uuid() for c in cases if getattr(c, "kind", "golden") == "convergence"}
-        user_wants_convergence = "Convergence" in only_labels or any(u in convergence_uuids for u in only_uuids)
+        user_wants_convergence = "convergence" in {t.lower() for t in only_labels} or any(u.upper() in convergence_uuids for u in only_uuids)
 
         if not user_wants_convergence:
             convergence_cases = [c for c in cases if getattr(c, "kind", "golden") == "convergence"]
@@ -810,7 +828,7 @@ def _handle_convergence_case(case: TestCase, start_time: float):
     from .convergence import run_case
 
     if ARG("dry_run"):
-        trace_display = case.trace if len(case.trace) <= 50 else case.trace[:47] + "..."
+        trace_display = _truncate(case.trace)
         cons.print(f"  (dry-run)     {trace_display:50s}   SKIP    [magenta]{case.get_uuid()}[/magenta]")
         return
 
@@ -824,7 +842,7 @@ def _handle_convergence_case(case: TestCase, start_time: float):
     global current_test_number  # noqa: PLW0603
     current_test_number += 1
     progress_str = f"({current_test_number:3d}/{total_test_count:3d})"
-    trace_display = case.trace if len(case.trace) <= 50 else case.trace[:47] + "..."
+    trace_display = _truncate(case.trace)
     cons.print(f"  {progress_str}    {trace_display:50s}  {duration:6.2f}    [magenta]{case.get_uuid()}[/magenta]")
 
     if not passed:
@@ -853,7 +871,7 @@ def _handle_case(case: TestCase, devices: typing.Set[int]):
 
     if ARG("dry_run"):
         # Truncate long traces for readability
-        trace_display = case.trace if len(case.trace) <= 50 else case.trace[:47] + "..."
+        trace_display = _truncate(case.trace)
         cons.print(f"  (dry-run)     {trace_display:50s}   SKIP    [magenta]{case.get_uuid()}[/magenta]")
         timeout_timer.cancel()
         return
@@ -903,10 +921,15 @@ def _handle_case(case: TestCase, devices: typing.Set[int]):
             raise MFCException(f"Test {case}: Failed to execute MFC.")
 
         _assert_particle_cloud_ib_state(case)
+        _assert_particle_cloud_el_state(case)
 
         pack, err = packer.pack(case.get_dirpath())
         if err is not None:
             raise MFCException(f"Test {case}: {err}")
+
+        if "Rank Cuts" in case.trace:  # toolchain/mfc/test_load_balance.py compares these cuts with the Python search
+            cuts = os.path.join(case.get_dirpath(), "restart_data", "lustre_rank_cuts_0.dat")
+            pack.set(PackEntry("restart_data/lustre_rank_cuts_0.dat", [float(v) for v in common.file_read(cuts).split()]))
 
         if pack.has_bad_values():
             raise MFCException(f"Test {case}: NaN or Inf detected in the case.")
@@ -923,6 +946,7 @@ def _handle_case(case: TestCase, devices: typing.Set[int]):
                 )
 
             _assert_species_bounds(case, pack, cmd.stdout, ARG("single"))
+            _assert_surface_energy_solve(case, cmd.stdout)
 
             golden_filepath = os.path.join(case.get_dirpath(), "golden.txt")
             if ARG("generate"):
@@ -979,9 +1003,8 @@ def _handle_case(case: TestCase, devices: typing.Set[int]):
             # A run-only case (kind = "smoke") has nothing to compare; any other case must, or the round trip passes vacuously.
             if getattr(case, "kind", "golden") != "smoke" and not restart_pack.entries:
                 raise MFCException(f"Test {case}: the restart run produced no output to compare (D/ is empty).")
-            # A CFL restart without IBs starts from n_start*t_save, not the checkpoint's true time (which only the IB state
-            # records), so it cannot match the straight run; run_restart checks instead that the checkpoint is not rewritten.
-            if restart_pack.entries and (not case.is_cfl_dt() or case.params.get("ib", "F") == "T"):
+            # A CFL restart resumes from the checkpoint's saved time, so it must match the straight run as well
+            if restart_pack.entries:
                 _, restart_msg = packtol.compare(restart_pack, straight_pack, packtol.Tolerance(tol, tol))
                 if restart_msg is not None:
                     raise MFCException(f"Test {case}: Restart roundtrip mismatch: {restart_msg}")
@@ -1016,7 +1039,7 @@ def _handle_case(case: TestCase, devices: typing.Set[int]):
         current_test_number += 1
         progress_str = f"({current_test_number:3d}/{total_test_count:3d})"
         # Truncate long traces for readability, showing test name prominently
-        trace_display = case.trace if len(case.trace) <= 50 else case.trace[:47] + "..."
+        trace_display = _truncate(case.trace)
         cons.print(f"  {progress_str}    {trace_display:50s}  {duration:6.2f}    [magenta]{case.get_uuid()}[/magenta]")
 
     except TestTimeoutError as exc:
@@ -1057,7 +1080,18 @@ def classify_error(exc: Exception) -> str:
     return ""
 
 
-def should_retry(attempt: int, max_attempts: int, aborting: bool) -> bool:
+_DETERMINISTIC_ERRORS = {"tolerance mismatch"}
+
+_ERROR_HINTS = {
+    "tolerance mismatch": "Consider --generate to update golden files or check tolerances",
+    "timeout": "Test may be hanging - check case configuration",
+    "NaN detected": "NaN detected - check numerical stability of the case",
+    "execution failed": "Check build logs and case parameters",
+    "GPU memory fault": "Check build logs and case parameters",
+}
+
+
+def should_retry(attempt: int, max_attempts: int, aborting: bool, exc: typing.Optional[Exception] = None) -> bool:
     """Whether a failed case gets another attempt.
 
     Retries here are expensive and, as far as can be measured, rarely help:
@@ -1068,8 +1102,11 @@ def should_retry(attempt: int, max_attempts: int, aborting: bool) -> bool:
     failure rate says the environment itself is broken -- a dead GPU, a bad node
     -- and in that state every remaining attempt is guaranteed to fail. Retrying
     through an abort turns the fail-fast into a slow one.
+
+    Tolerance/golden mismatches are deterministic: the same binary on the same
+    input reaches the same comparison, so they are never retried.
     """
-    if aborting:
+    if aborting or (exc is not None and classify_error(exc) in _DETERMINISTIC_ERRORS):
         return False
 
     return attempt < max_attempts
@@ -1083,7 +1120,7 @@ def handle_case(case: TestCase, devices: typing.Set[int]):
     if abort_tests.is_set():
         return  # Exit gracefully if abort was requested
 
-    nAttempts = 0
+    n_attempts = 0
     last_error = None
     if ARG("single"):
         max_attempts = max(ARG("max_attempts"), 3)
@@ -1091,7 +1128,7 @@ def handle_case(case: TestCase, devices: typing.Set[int]):
         max_attempts = ARG("max_attempts")
 
     while True:
-        nAttempts += 1
+        n_attempts += 1
 
         try:
             _handle_case(case, devices)
@@ -1099,7 +1136,7 @@ def handle_case(case: TestCase, devices: typing.Set[int]):
                 nSKIP += 1
             else:
                 nPASS += 1
-                if nAttempts > 1:
+                if n_attempts > 1:
                     # A rescue: the case failed and a retry recovered it. Nothing
                     # recorded this before, so a pass on attempt 3 was
                     # indistinguishable from a pass on attempt 1 -- which is why
@@ -1108,41 +1145,32 @@ def handle_case(case: TestCase, devices: typing.Set[int]):
                     # very different things for a tolerance mismatch than for an
                     # execution failure.
                     nRESCUED += 1
-                    cons.print(f"    [yellow]recovered on attempt {nAttempts}[/yellow] ({classify_error(last_error) or 'unclassified'}): {case.trace}")
+                    cons.print(f"    [yellow]recovered on attempt {n_attempts}[/yellow] ({classify_error(last_error) or 'unclassified'}): {case.trace}")
         except Exception as exc:
             last_error = exc
-            if should_retry(nAttempts, max_attempts, abort_tests.is_set()):
+            if should_retry(n_attempts, max_attempts, abort_tests.is_set(), exc):
                 continue
             nFAIL += 1
 
             # Enhanced real-time failure feedback
-            trace_display = case.trace if len(case.trace) <= 50 else case.trace[:47] + "..."
+            trace_display = _truncate(case.trace)
             cons.print()
             cons.print(f"  [bold red]✗ FAILED:[/bold red] {trace_display}")
             cons.print(f"    UUID: [magenta]{case.get_uuid()}[/magenta]")
-            cons.print(f"    Attempts: {nAttempts}")
+            cons.print(f"    Attempts: {n_attempts}")
 
             cons.print(f"    Error: {exc}")
 
-            # Provide helpful hints based on error type
-            exc_lower = str(exc).lower()
-            if "tolerance" in exc_lower or "golden" in exc_lower or "mismatch" in exc_lower:
-                cons.print("    [dim]Hint: Consider --generate to update golden files or check tolerances[/dim]")
-            elif "timeout" in exc_lower:
-                cons.print("    [dim]Hint: Test may be hanging - check case configuration[/dim]")
-            elif "nan" in exc_lower:
-                cons.print("    [dim]Hint: NaN detected - check numerical stability of the case[/dim]")
-            elif "failed to execute" in exc_lower:
-                cons.print("    [dim]Hint: Check build logs and case parameters[/dim]")
+            error_type = classify_error(exc)
+            if error_type in _ERROR_HINTS:
+                cons.print(f"    [dim]Hint: {_ERROR_HINTS[error_type]}[/dim]")
             cons.print()
 
             # Track failed test details for summary
-            error_type = classify_error(exc)
-
-            failed_tests.append({"trace": case.trace, "uuid": case.get_uuid(), "error_type": error_type, "attempts": nAttempts})
+            failed_tests.append({"trace": case.trace, "uuid": case.get_uuid(), "error_type": error_type, "attempts": n_attempts})
 
             # Still collect for final summary
-            errors.append(f"[bold red]Failed test {case} after {nAttempts} attempt(s).[/bold red]")
+            errors.append(f"[bold red]Failed test {case} after {n_attempts} attempt(s).[/bold red]")
             errors.append(f"{exc}")
 
         # Check if we should abort early due to high failure rate

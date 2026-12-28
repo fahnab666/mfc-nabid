@@ -1,6 +1,7 @@
 import dataclasses
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +23,22 @@ class BenchCase:
     slug: str
     path: str
     args: typing.List[str]
+
+
+# A case's field output (written beside its case.py); nothing reads it once the summary is taken.
+CASE_OUTPUT_DIRS = ("D", "p_all", "silo_hdf5", "restart_data")
+
+
+def remove_case_outputs(case_path: str) -> None:
+    """Delete a benchmark case's field output when MFC_BENCH_CLEAN=1 (set by CI).
+
+    Each case writes tens of GB beside its case.py; on self-hosted runners these
+    otherwise stay in the checkout between runs.
+    """
+    if os.environ.get("MFC_BENCH_CLEAN") != "1":
+        return
+    for name in CASE_OUTPUT_DIRS:
+        shutil.rmtree(os.path.join(os.path.dirname(case_path), name), ignore_errors=True)
 
 
 def bench_failure_report(log_filepath: str) -> str:
@@ -91,9 +108,14 @@ def bench(targets=None):
 
             cons.print(f"{str(i + 1).zfill(len(CASES) // 10 + 1)}/{len(CASES)}: {case.slug} @ [bold]{os.path.relpath(case.path)}[/bold]")
             cons.indent()
+            remove_case_outputs(case.path)
             cons.print()
             cons.print(f"> Log:     [bold]{os.path.relpath(log_filepath)}[/bold]")
             cons.print(f"> Summary: [bold]{os.path.relpath(summary_filepath)}[/bold]")
+
+            # Same offload diagnostics the test harness uses: these cases run on GPUs too, and a
+            # fault here was previously reported as a bare address.
+            env = fault_diagnostic_env(dict(os.environ))
 
             try:
                 for attempt in range(1, max_attempts + 1):
@@ -103,10 +125,7 @@ def bench(targets=None):
                                 ["./mfc.sh", "run", case.path] + ["--targets"] + [t.name for t in targets] + ["--output-summary", summary_filepath] + case.args + ["--", "--gbpp", str(ARG("mem"))],
                                 stdout=log_file,
                                 stderr=subprocess.STDOUT,
-                                # Same offload diagnostics the test harness uses:
-                                # these cases run on GPUs too, and a fault here
-                                # was previously reported as a bare address.
-                                env=fault_diagnostic_env(dict(os.environ)),
+                                env=env,
                             )
 
                         # Check return code (handle CompletedProcess or int defensively)
@@ -166,6 +185,8 @@ def bench(targets=None):
                         results["cases"][case.slug] = {
                             "description": dataclasses.asdict(case),
                             "output_summary": summary,
+                            # What bench.py set beyond the caller's environment: part of how the case ran.
+                            "env": {k: v for k, v in env.items() if os.environ.get(k) != v},
                         }
                         cons.print(f"[bold green]✓[/bold green] Case {case.slug} completed successfully")
                         break
@@ -181,6 +202,7 @@ def bench(targets=None):
                         failed_cases.append(case.slug)
 
             finally:
+                remove_case_outputs(case.path)
                 cons.unindent()
 
         # Always write results (even partial) so diff() can compare the intersection

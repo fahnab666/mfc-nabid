@@ -28,7 +28,7 @@ module m_data_output
 
     private
     public :: s_write_serial_data_files, s_write_parallel_data_files, s_write_data_files, s_initialize_data_output_module, &
-        & s_finalize_data_output_module, s_write_ib_state_0_file
+        & s_finalize_data_output_module, s_write_ib_state_0_file, s_write_el_state_0_file
 
     type(scalar_field), allocatable, dimension(:) :: q_cons_temp
 
@@ -402,7 +402,7 @@ contains
         integer, dimension(MPI_STATUS_SIZE)  :: status
         integer(KIND=MPI_OFFSET_KIND)        :: disp
         integer(KIND=MPI_OFFSET_KIND)        :: m_MOK, n_MOK, p_MOK
-        integer(KIND=MPI_OFFSET_KIND)        :: WP_MOK, var_MOK, str_MOK
+        integer(KIND=MPI_OFFSET_KIND)        :: STP_MOK, var_MOK, str_MOK
         integer(KIND=MPI_OFFSET_KIND)        :: NVARS_MOK
         integer(KIND=MPI_OFFSET_KIND)        :: MOK
         character(LEN=path_len + 2*name_len) :: file_loc
@@ -477,7 +477,7 @@ contains
             m_MOK = int(m_glb_save, MPI_OFFSET_KIND)
             n_MOK = int(n_glb_save, MPI_OFFSET_KIND)
             p_MOK = int(p_glb_save, MPI_OFFSET_KIND)
-            WP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
+            STP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
             MOK = int(1._wp, MPI_OFFSET_KIND)
             str_MOK = int(name_len, MPI_OFFSET_KIND)
             NVARS_MOK = int(sys_size, MPI_OFFSET_KIND)
@@ -551,7 +551,7 @@ contains
             m_MOK = int(m_glb + 1, MPI_OFFSET_KIND)
             n_MOK = int(n_glb + 1, MPI_OFFSET_KIND)
             p_MOK = int(p_glb + 1, MPI_OFFSET_KIND)
-            WP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
+            STP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
             MOK = int(1._wp, MPI_OFFSET_KIND)
             str_MOK = int(name_len, MPI_OFFSET_KIND)
             NVARS_MOK = int(sys_size, MPI_OFFSET_KIND)
@@ -560,7 +560,7 @@ contains
                 do i = 1, sys_size
                     var_MOK = int(i, MPI_OFFSET_KIND)
 
-                    disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                    disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
 
                     call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
                     call MPI_FILE_WRITE_ALL(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
@@ -569,7 +569,7 @@ contains
                     do i = sys_size + 1, sys_size + 2*nb*nnode
                         var_MOK = int(i, MPI_OFFSET_KIND)
 
-                        disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                        disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
 
                         call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
                         call MPI_FILE_WRITE_ALL(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
@@ -579,7 +579,7 @@ contains
                 do i = 1, sys_size
                     var_MOK = int(i, MPI_OFFSET_KIND)
 
-                    disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                    disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
 
                     call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
                     call MPI_FILE_WRITE_ALL(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
@@ -599,7 +599,7 @@ contains
                         end do
                     end do
                     var_MOK = int(sys_size + 1, MPI_OFFSET_KIND)
-                    disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                    disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
                     call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(1), 'native', mpi_info_int, ierr)
                     call MPI_FILE_WRITE_ALL(ifile, beta_ones, data_size*mpi_io_type, mpi_io_p, status, ierr)
                     deallocate (beta_ones)
@@ -704,9 +704,9 @@ contains
         close (iu)
 
         if (down_sample) then
-            m_ds = int((m + 1)/3) - 1
-            n_ds = int((n + 1)/3) - 1
-            p_ds = int((p + 1)/3) - 1
+            m_ds = int((m + 1)/down_sample_factor) - 1
+            n_ds = int((n + 1)/down_sample_factor) - 1
+            p_ds = int((p + 1)/down_sample_factor) - 1
 
             allocate (q_cons_temp(1:sys_size))
             do i = 1, sys_size
@@ -789,6 +789,29 @@ contains
         end subroutine s_write_ib_state_record
 
     end subroutine s_write_ib_state_0_file
+
+    !> @brief Writes the EL cloud entities to restart_data/el_bubbles_0.dat or el_particles_0.dat as raw records in generation
+    !! order, each in the EL input-file column layout; rank 0 only
+    impure subroutine s_write_el_state_0_file(lag_entities, num_lag_entities)
+
+        real(wp), dimension(:,:), intent(in)           :: lag_entities
+        integer, intent(in)                            :: num_lag_entities
+        character(LEN=len_trim(case_dir) + 2*name_len) :: file_loc
+        integer                                        :: i, ios, file_unit, num_columns
+
+        num_columns = merge(num_lag_bubble_input_vars, num_lag_particle_input_vars, bubbles_lagrange)
+
+        call s_create_directory(trim(case_dir) // '/restart_data')
+        file_loc = trim(case_dir) // '/restart_data/el_' // trim(merge('bubbles  ', 'particles', bubbles_lagrange)) // '_0.dat'
+
+        open (newunit=file_unit, file=trim(file_loc), form='unformatted', access='stream', status='replace', iostat=ios)
+        if (ios /= 0) call s_mpi_abort('Cannot open EL state output file: ' // trim(file_loc))
+        do i = 1, num_lag_entities
+            write (file_unit) lag_entities(1:num_columns,i)
+        end do
+        close (file_unit)
+
+    end subroutine s_write_el_state_0_file
 
     !> Resets s_write_data_files pointer
     impure subroutine s_finalize_data_output_module

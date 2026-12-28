@@ -49,6 +49,9 @@ SIM_GPU_DECL_VARS = {
     "adap_dt_max_iters",
     "adap_dt_tol",
     "adv_n",
+    "amr_tag_abs",
+    "amr_tag_species",
+    "amr_tag_var",
     "alpha_bar",
     "alt_soundspeed",
     "avg_state",
@@ -57,6 +60,7 @@ SIM_GPU_DECL_VARS = {
     "bubbles_lagrange",
     "particles_lagrange",
     "cfl_target",
+    "coefficient_of_friction",
     "cont_damage",
     "cont_damage_s",
     "cyl_coord",
@@ -70,7 +74,6 @@ SIM_GPU_DECL_VARS = {
     "hypo_hll_interface_rhs",
     "hypoelasticity",
     "ib",
-    "ib_coefficient_of_friction",
     "ib_friction_slip_eps",
     "ic_beta",
     "ic_eps",
@@ -94,9 +97,10 @@ SIM_GPU_DECL_VARS = {
     "mixture_err",
     "model_eqns",
     "mp_weno",
+    "proj_woods_modulus",
     "mhd",
     "mpp_lim",
-    "muscl_eps",
+    "muscl_char",
     "muscl_lim",
     "muscl_order",
     "muscl_polyn",
@@ -122,6 +126,8 @@ SIM_GPU_DECL_VARS = {
     "riemann_hypo_ADC",
     "sigma",
     "surface_tension",
+    "surface_tension_model",
+    "curvature_cap",
     "synth_U_inf",
     "synthetic_turbulence",
     "tau_star",
@@ -294,7 +300,10 @@ def generate_constants_fpp() -> str:
             continue
         emitted_prefixes.add(prefix)
         for name, value in sorted(names.items(), key=lambda kv: kv[1]):
-            lines.append(f"integer, parameter :: {prefix}_{name} = {value}")
+            constant = f"{prefix}_{name}"
+            if constraint.get("fortran_uppercase"):
+                constant = constant.upper()
+            lines.append(f"integer, parameter :: {constant} = {value}")
     return "\n".join(lines) + "\n"
 
 
@@ -546,10 +555,6 @@ _STRUCT_ROOTS = frozenset({"bc_x", "bc_y", "bc_z", "x_domain", "y_domain", "z_do
 _MANUAL_ARRAY_RESIDUE = frozenset({"synth_n_waves_per_shell", "synth_k_shell", "synth_amp_shell", "turb_pos", "synth_L"})
 
 # Variables excluded from broadcast generation (derived post-broadcast or non-namelist).
-# muscl_eps was previously excluded here on the assumption that it was derived
-# post-broadcast, but the derivation only fires under f_is_default(muscl_eps),
-# and default values are assigned on rank 0 only.  Every multi-rank MUSCL run
-# therefore had rank-divergent muscl_eps.  Removed from exclusion to fix the bug.
 _BCAST_EXCLUDE: frozenset = frozenset()
 
 # Post-process scalars that are namelist-bound but consumed on rank 0 only (reading/init).

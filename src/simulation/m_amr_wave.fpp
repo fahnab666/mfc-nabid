@@ -15,8 +15,9 @@ module m_amr_wave
     use m_precision_select
     use m_global_parameters
     use m_mpi_proxy, only: s_mpi_abort  ! @:ASSERT expands to it
+    use m_mpi_common, only: f_rdma_padded_count
     use m_amr_state, only: s_amr_size_int, s_amr_size_int3, s_amr_size_real, amr_tsq, amr_tsq_tch, amr_n_tsq, amr_tag_gen, &
-        & amr_tag_base
+        & amr_tag_base, amr_tag_ngen
 
     implicit none
 
@@ -134,7 +135,7 @@ contains
             end do
             amr_n_tsq(d) = 0
         end do
-        amr_tag_gen(band) = mod(amr_tag_gen(band) + 1, 16)
+        amr_tag_gen(band) = mod(amr_tag_gen(band) + 1, amr_tag_ngen)
 
     end subroutine s_amr_tag_wave_open
 
@@ -157,7 +158,7 @@ contains
 
         integer, intent(in) :: band, sq
 
-        t = amr_tag_base + band*65536 + amr_tag_gen(band)*4096 + sq
+        t = amr_tag_base + (band*amr_tag_ngen + amr_tag_gen(band))*4096 + sq
 
     end function f_amr_wave_tag_of
 
@@ -231,7 +232,7 @@ contains
         integer                              :: isl
 
         do isl = 1, msl
-            call s_amr_wave_add(s, peer, blk, tb(:,isl), te(:,isl), sys_size*product(te(:,isl) - tb(:,isl) + 1))
+            call s_amr_wave_add(s, peer, blk, tb(:,isl), te(:,isl), amr_nst*product(te(:,isl) - tb(:,isl) + 1))
         end do
 
     end subroutine s_amr_wave_add_slabs
@@ -268,6 +269,7 @@ contains
             r = s%prank(ip)
             s%pnx(ip) = bnx(r)
             s%pwords(ip) = bwords(r)
+            if (dev) s%pwords(ip) = f_rdma_padded_count(bwords(r))  ! device messages: see m_mpi_common
             s%pbase(ip) = base; base = base + s%pwords(ip)
             bmap(r) = 0; bnx(r) = 0; bwords(r) = 0
         end do

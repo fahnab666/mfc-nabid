@@ -19,8 +19,7 @@ module m_global_parameters
     implicit none
 
     ! Logistics
-    integer :: num_procs     !< Number of processors
-    logical :: non_axis_sym  !< Use existing IC data
+    integer :: num_procs  !< Number of processors
     logical :: cfl_dt
 
     ! Computational Domain Parameters
@@ -84,8 +83,8 @@ module m_global_parameters
     !> @name Immersed Boundaries
     !> @{
     ! patch_ib, ib_airfoil, stl_models: auto-generated in generated_decls.fpp
-    !> Per-airfoil computed surface grids (unused in pre_process)
-    type(ib_airfoil_grid), allocatable, dimension(:) :: ib_airfoil_grids
+    !> Per-airfoil computed surface grids, for airfoil initial-condition patches (geometry 22) and airfoil-shaped particle clouds
+    type(ib_airfoil_grid), dimension(num_ib_airfoils_max) :: ib_airfoil_grids
     !> @}
 
     !> @name Non-polytropic bubble gas compression
@@ -278,6 +277,13 @@ contains
             patch_ib(i)%inj_species = 0
             patch_ib(i)%burn_rate_exp = 0._wp
             patch_ib(i)%burn_rate_pref = 0._wp
+            patch_ib(i)%inj_fluid = 0
+            patch_ib(i)%inj_rho = 0._wp
+            patch_ib(i)%inj_radius = 0._wp
+            patch_ib(i)%inj_center = 0._wp
+            patch_ib(i)%inj_profile = 0
+            patch_ib(i)%inj_swirl = 0._wp
+            patch_ib(i)%inj_tau = 0._wp
 
             ! Variables to handle moving immersed boundaries, defaulting to no movement
             patch_ib(i)%moving_ibm = 0
@@ -319,15 +325,28 @@ contains
             particle_cloud(i)%num_particles = 0
             particle_cloud(i)%radius = dflt_real
             particle_cloud(i)%mass = dflt_real
+            particle_cloud(i)%density = dflt_real
+            particle_cloud(i)%radius_sigma = dflt_real
+            particle_cloud(i)%radius_min = dflt_real
+            particle_cloud(i)%radius_max = dflt_real
+            particle_cloud(i)%radius_ratio(:) = 1._wp
+            particle_cloud(i)%radius_fraction(:) = 0._wp
             particle_cloud(i)%min_spacing = 0._wp
             particle_cloud(i)%shell_inner_radius = dflt_real
             particle_cloud(i)%shell_outer_radius = dflt_real
             particle_cloud(i)%moving_ibm = 0
             particle_cloud(i)%seed = 0
-            particle_cloud(i)%cloud_geometry = 1
+            particle_cloud(i)%particle_type = PARTICLE_TYPE_IB
+            particle_cloud(i)%cloud_geometry = GEOMETRY_BOX
+            particle_cloud(i)%region_radius = dflt_real
+            particle_cloud(i)%angles(:) = 0._wp
+            particle_cloud(i)%airfoil_id = dflt_int
+            particle_cloud(i)%model_id = dflt_int
             particle_cloud(i)%shell_axis = 3
+            particle_cloud(i)%filepath = dflt_char
             particle_cloud(i)%packing_method = dflt_int
             particle_cloud(i)%periodic = 0
+            particle_cloud(i)%pdf = 1._wp
         end do
 
         do i = 1, num_ib_airfoils_max

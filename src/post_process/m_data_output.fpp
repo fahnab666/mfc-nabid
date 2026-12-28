@@ -47,6 +47,8 @@ module m_data_output
 
     !> Name of the Lagrangian output files and Silo point mesh: lag_bubbles or lag_particles
     character(len=13), private :: lag_name = 'lag_bubbles'
+    integer, private           :: intf_unit = -1    !< File unit of intf_data.dat
+    integer, private           :: energy_unit = -1  !< File unit of eng_data.dat
 
 contains
 
@@ -395,7 +397,7 @@ contains
         write (file_path, '(A)') '/intf_data.dat'
         file_path = trim(case_dir) // trim(file_path)
 
-        open (211, FILE=trim(file_path), form='formatted', POSITION='append', STATUS='unknown')
+        open (newunit=intf_unit, FILE=trim(file_path), form='formatted', POSITION='append', STATUS='unknown')
 
     end subroutine s_open_intf_data_file
 
@@ -407,7 +409,7 @@ contains
         write (file_path, '(A)') '/eng_data.dat'
         file_path = trim(case_dir) // trim(file_path)
 
-        open (251, FILE=trim(file_path), form='formatted', POSITION='append', STATUS='unknown')
+        open (newunit=energy_unit, FILE=trim(file_path), form='formatted', POSITION='append', STATUS='unknown')
 
     end subroutine s_open_energy_data_file
 
@@ -902,6 +904,70 @@ contains
 
     end subroutine s_write_amr_to_formatted_database_file
 
+#ifdef MFC_MPI
+    !> Byte offset of the per-bubble data in a Lagrangian restart file: the header holds the total particle count, time, dt, the
+    !! rank count, and one particle count per rank.
+    impure function f_lag_restart_data_offset(file_num_procs) result(disp)
+
+        integer, intent(in)           :: file_num_procs
+        integer(KIND=MPI_OFFSET_KIND) :: disp
+        integer                       :: tot_part, proc_count  !< Mold variables for the header integer sizes
+        real(wp)                      :: header_time
+
+        disp = int(sizeof(tot_part) + 2*sizeof(header_time) + sizeof(file_num_procs) + file_num_procs*sizeof(proc_count), &
+                   & MPI_OFFSET_KIND)
+
+    end function f_lag_restart_data_offset
+
+    !> Read the Lagrangian restart header (total particle count, time, dt, rank count, per-rank particle counts) on rank 0 and
+    !! broadcast it. The dt entry is read to advance past it and is not returned.
+    impure subroutine s_read_lag_restart_header(file_loc, file_tot_part, file_time, file_num_procs, proc_bubble_counts)
+
+        character(len=*), intent(in)                    :: file_loc
+        integer, intent(out)                            :: file_tot_part, file_num_procs
+        real(wp), intent(out)                           :: file_time
+        integer, dimension(:), allocatable, intent(out) :: proc_bubble_counts
+        integer, dimension(MPI_STATUS_SIZE)             :: status
+        integer(KIND=MPI_OFFSET_KIND)                   :: disp
+        integer                                         :: ifile, ierr
+        real(wp)                                        :: file_dt
+
+        if (proc_rank == 0) then
+            call MPI_FILE_OPEN(MPI_COMM_SELF, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
+            call s_check_mpi_file_open(ierr, file_loc)
+
+            call MPI_FILE_READ(ifile, file_tot_part, 1, MPI_INTEGER, status, ierr)
+            call MPI_FILE_READ(ifile, file_time, 1, mpi_p, status, ierr)
+            call MPI_FILE_READ(ifile, file_dt, 1, mpi_p, status, ierr)
+            call MPI_FILE_READ(ifile, file_num_procs, 1, MPI_INTEGER, status, ierr)
+
+            call MPI_FILE_CLOSE(ifile, ierr)
+        end if
+
+        call MPI_BCAST(file_tot_part, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+        call MPI_BCAST(file_time, 1, mpi_p, 0, MPI_COMM_WORLD, ierr)
+        call MPI_BCAST(file_dt, 1, mpi_p, 0, MPI_COMM_WORLD, ierr)
+        call MPI_BCAST(file_num_procs, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+
+        allocate (proc_bubble_counts(file_num_procs))
+
+        if (proc_rank == 0) then
+            call MPI_FILE_OPEN(MPI_COMM_SELF, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
+            call s_check_mpi_file_open(ierr, file_loc)
+
+            ! Skip to processor counts position
+            disp = int(sizeof(file_tot_part) + 2*sizeof(file_time) + sizeof(file_num_procs), MPI_OFFSET_KIND)
+            call MPI_FILE_SEEK(ifile, disp, MPI_SEEK_SET, ierr)
+            call MPI_FILE_READ(ifile, proc_bubble_counts, file_num_procs, MPI_INTEGER, status, ierr)
+
+            call MPI_FILE_CLOSE(ifile, ierr)
+        end if
+
+        call MPI_BCAST(proc_bubble_counts, file_num_procs, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+
+    end subroutine s_read_lag_restart_header
+#endif
+
     !> Write the post-processed results in the folder 'lag_bubbles_data'
     impure subroutine s_write_lag_bubbles_results_to_text(t_step)
 
@@ -918,8 +984,9 @@ contains
         logical                                :: file_exist
         integer, dimension(2)                  :: gsizes, lsizes, start_idx_part
         integer                                :: ifile
+        integer                                :: lag_unit  !< File unit of the lag_* text output
         integer                                :: ierr
-        real(wp)                               :: file_time, file_dt
+        real(wp)                               :: file_time
         integer                                :: file_num_procs, file_tot_part
         integer                                :: i
         integer, dimension(:), allocatable     :: proc_bubble_counts
@@ -939,39 +1006,8 @@ contains
 
         if (.not. parallel_io) return
 
-        if (proc_rank == 0) then
-            call MPI_FILE_OPEN(MPI_COMM_SELF, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
-            call s_check_mpi_file_open(ierr, file_loc)
-
-            call MPI_FILE_READ(ifile, file_tot_part, 1, MPI_INTEGER, status, ierr)
-            call MPI_FILE_READ(ifile, file_time, 1, mpi_p, status, ierr)
-            call MPI_FILE_READ(ifile, file_dt, 1, mpi_p, status, ierr)
-            call MPI_FILE_READ(ifile, file_num_procs, 1, MPI_INTEGER, status, ierr)
-
-            call MPI_FILE_CLOSE(ifile, ierr)
-        end if
-
-        call MPI_BCAST(file_tot_part, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
-        call MPI_BCAST(file_time, 1, mpi_p, 0, MPI_COMM_WORLD, ierr)
-        call MPI_BCAST(file_dt, 1, mpi_p, 0, MPI_COMM_WORLD, ierr)
-        call MPI_BCAST(file_num_procs, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+        call s_read_lag_restart_header(file_loc, file_tot_part, file_time, file_num_procs, proc_bubble_counts)
         time_real = file_time
-
-        allocate (proc_bubble_counts(file_num_procs))
-
-        if (proc_rank == 0) then
-            call MPI_FILE_OPEN(MPI_COMM_SELF, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
-            call s_check_mpi_file_open(ierr, file_loc)
-
-            ! Skip to processor counts position
-            disp = int(sizeof(file_tot_part) + 2*sizeof(file_time) + sizeof(file_num_procs), MPI_OFFSET_KIND)
-            call MPI_FILE_SEEK(ifile, disp, MPI_SEEK_SET, ierr)
-            call MPI_FILE_READ(ifile, proc_bubble_counts, file_num_procs, MPI_INTEGER, status, ierr)
-
-            call MPI_FILE_CLOSE(ifile, ierr)
-        end if
-
-        call MPI_BCAST(proc_bubble_counts, file_num_procs, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
 
         if (file_tot_part > 0) then
             gsizes(1) = file_tot_part
@@ -987,8 +1023,7 @@ contains
             call MPI_FILE_OPEN(MPI_COMM_WORLD, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
             call s_check_mpi_file_open(ierr, file_loc)
 
-            disp = int(sizeof(file_tot_part) + 2*sizeof(file_time) + sizeof(file_num_procs) &
-                       & + file_num_procs*sizeof(proc_bubble_counts(1)), MPI_OFFSET_KIND)
+            disp = f_lag_restart_data_offset(file_num_procs)
             call MPI_FILE_SET_VIEW(ifile, disp, mpi_p, view, 'native', mpi_info_null, ierr)
 
             allocate (MPI_IO_DATA_lg_bubbles(file_tot_part,1:lag_io_vars))
@@ -999,58 +1034,58 @@ contains
             file_loc = trim(case_dir) // '/' // trim(lag_name) // '_post_process/' // trim(file_loc)
 
             if (proc_rank == 0) then
-                open (unit=29, file=file_loc, form='formatted', position='rewind')
+                open (newunit=lag_unit, file=file_loc, form='formatted', position='rewind')
 
                 if (lag_header) then
-                    write (29, '(A)', advance='no')
-                    if (lag_id_wrt) write (29, '(A8)', advance='no') 'id, '
-                    if (lag_pos_wrt) write (29, '(3(A17))', advance='no') 'px, ', 'py, ', 'pz, '
-                    if (lag_pos_prev_wrt) write (29, '(3(A17))', advance='no') 'pvx, ', 'pvy, ', 'pvz, '
-                    if (lag_vel_wrt) write (29, '(3(A17))', advance='no') 'vx, ', 'vy, ', 'vz, '
-                    if (lag_rad_wrt) write (29, '(A17)', advance='no') 'radius, '
-                    if (lag_rvel_wrt) write (29, '(A17)', advance='no') 'rvel, '
-                    if (lag_r0_wrt) write (29, '(A17)', advance='no') 'r0, '
-                    if (lag_rmax_wrt) write (29, '(A17)', advance='no') 'rmax, '
-                    if (lag_rmin_wrt) write (29, '(A17)', advance='no') 'rmin, '
-                    if (lag_dphidt_wrt) write (29, '(A17)', advance='no') 'dphidt, '
-                    if (lag_pres_wrt) write (29, '(A17)', advance='no') 'pressure, '
-                    if (lag_mv_wrt) write (29, '(A17)', advance='no') 'mv, '
-                    if (lag_mg_wrt) write (29, '(A17)', advance='no') 'mg, '
-                    if (lag_betaT_wrt) write (29, '(A17)', advance='no') 'betaT, '
-                    if (lag_betaC_wrt) write (29, '(A17)', advance='no') 'betaC, '
-                    if (lag_voidfrac_wrt) write (29, '(A17)', advance='no') 'voidFraction, '
-                    write (29, '(A15)') 'time'
+                    write (lag_unit, '(A)', advance='no')
+                    if (lag_id_wrt) write (lag_unit, '(A8)', advance='no') 'id, '
+                    if (lag_pos_wrt) write (lag_unit, '(3(A17))', advance='no') 'px, ', 'py, ', 'pz, '
+                    if (lag_pos_prev_wrt) write (lag_unit, '(3(A17))', advance='no') 'pvx, ', 'pvy, ', 'pvz, '
+                    if (lag_vel_wrt) write (lag_unit, '(3(A17))', advance='no') 'vx, ', 'vy, ', 'vz, '
+                    if (lag_rad_wrt) write (lag_unit, '(A17)', advance='no') 'radius, '
+                    if (lag_rvel_wrt) write (lag_unit, '(A17)', advance='no') 'rvel, '
+                    if (lag_r0_wrt) write (lag_unit, '(A17)', advance='no') 'r0, '
+                    if (lag_rmax_wrt) write (lag_unit, '(A17)', advance='no') 'rmax, '
+                    if (lag_rmin_wrt) write (lag_unit, '(A17)', advance='no') 'rmin, '
+                    if (lag_dphidt_wrt) write (lag_unit, '(A17)', advance='no') 'dphidt, '
+                    if (lag_pres_wrt) write (lag_unit, '(A17)', advance='no') 'pressure, '
+                    if (lag_mv_wrt) write (lag_unit, '(A17)', advance='no') 'mv, '
+                    if (lag_mg_wrt) write (lag_unit, '(A17)', advance='no') 'mg, '
+                    if (lag_betaT_wrt) write (lag_unit, '(A17)', advance='no') 'betaT, '
+                    if (lag_betaC_wrt) write (lag_unit, '(A17)', advance='no') 'betaC, '
+                    if (lag_voidfrac_wrt) write (lag_unit, '(A17)', advance='no') 'voidFraction, '
+                    write (lag_unit, '(A15)') 'time'
                 end if
 
                 do i = 1, file_tot_part
                     id = int(MPI_IO_DATA_lg_bubbles(i, 1))
                     inputvals(1:20) = MPI_IO_DATA_lg_bubbles(i,2:21)
                     if (id > 0) then
-                        write (29, '(100(A))', advance='no') ''
-                        if (lag_id_wrt) write (29, '(I6, A)', advance='no') id, ', '
-                        if (lag_pos_wrt) write (29, '(3(E15.7, A))', advance='no') inputvals(1), ', ', inputvals(2), ', ', &
+                        write (lag_unit, '(100(A))', advance='no') ''
+                        if (lag_id_wrt) write (lag_unit, '(I6, A)', advance='no') id, ', '
+                        if (lag_pos_wrt) write (lag_unit, '(3(E15.7, A))', advance='no') inputvals(1), ', ', inputvals(2), ', ', &
                             & inputvals(3), ', '
-                        if (lag_pos_prev_wrt) write (29, '(3(E15.7, A))', advance='no') inputvals(4), ', ', inputvals(5), ', ', &
-                            & inputvals(6), ', '
-                        if (lag_vel_wrt) write (29, '(3(E15.7, A))', advance='no') inputvals(7), ', ', inputvals(8), ', ', &
+                        if (lag_pos_prev_wrt) write (lag_unit, '(3(E15.7, A))', advance='no') inputvals(4), ', ', inputvals(5), &
+                            & ', ', inputvals(6), ', '
+                        if (lag_vel_wrt) write (lag_unit, '(3(E15.7, A))', advance='no') inputvals(7), ', ', inputvals(8), ', ', &
                             & inputvals(9), ', '
-                        if (lag_rad_wrt) write (29, '(E15.7, A)', advance='no') inputvals(10), ', '
-                        if (lag_rvel_wrt) write (29, '(E15.7, A)', advance='no') inputvals(11), ', '
-                        if (lag_r0_wrt) write (29, '(E15.7, A)', advance='no') inputvals(12), ', '
-                        if (lag_rmax_wrt) write (29, '(E15.7, A)', advance='no') inputvals(13), ', '
-                        if (lag_rmin_wrt) write (29, '(E15.7, A)', advance='no') inputvals(14), ', '
-                        if (lag_dphidt_wrt) write (29, '(E15.7, A)', advance='no') inputvals(15), ', '
-                        if (lag_pres_wrt) write (29, '(E15.7, A)', advance='no') inputvals(16), ', '
-                        if (lag_mv_wrt) write (29, '(E15.7, A)', advance='no') inputvals(17), ', '
-                        if (lag_mg_wrt) write (29, '(E15.7, A)', advance='no') inputvals(18), ', '
-                        if (lag_betaT_wrt) write (29, '(E15.7, A)', advance='no') inputvals(19), ', '
-                        if (lag_betaC_wrt) write (29, '(E15.7, A)', advance='no') inputvals(20), ', '
+                        if (lag_rad_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(10), ', '
+                        if (lag_rvel_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(11), ', '
+                        if (lag_r0_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(12), ', '
+                        if (lag_rmax_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(13), ', '
+                        if (lag_rmin_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(14), ', '
+                        if (lag_dphidt_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(15), ', '
+                        if (lag_pres_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(16), ', '
+                        if (lag_mv_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(17), ', '
+                        if (lag_mg_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(18), ', '
+                        if (lag_betaT_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(19), ', '
+                        if (lag_betaC_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(20), ', '
                         ! Column 12: bubble radial velocity, or particle volume fraction for particles
-                        if (lag_voidfrac_wrt) write (29, '(E15.7, A)', advance='no') inputvals(11), ', '
-                        write (29, '(E15.7)') time_real
+                        if (lag_voidfrac_wrt) write (lag_unit, '(E15.7, A)', advance='no') inputvals(11), ', '
+                        write (lag_unit, '(E15.7)') time_real
                     end if
                 end do
-                close (29)
+                close (lag_unit)
             end if
 
             deallocate (MPI_IO_DATA_lg_bubbles)
@@ -1065,8 +1100,7 @@ contains
             call MPI_FILE_OPEN(MPI_COMM_WORLD, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
             call s_check_mpi_file_open(ierr, file_loc)
 
-            disp = int(sizeof(file_tot_part) + 2*sizeof(file_time) + sizeof(file_num_procs) &
-                       & + file_num_procs*sizeof(proc_bubble_counts(1)), MPI_OFFSET_KIND)
+            disp = f_lag_restart_data_offset(file_num_procs)
             call MPI_FILE_SET_VIEW(ifile, disp, mpi_p, view, 'native', mpi_info_null, ierr)
 
             call MPI_FILE_READ_ALL(ifile, lag_io_null, 0, mpi_p, status, ierr)
@@ -1093,7 +1127,7 @@ contains
         logical                                         :: file_exist
         integer, dimension(2)                           :: gsizes, lsizes, start_idx_part
         integer                                         :: ifile, ierr, nBub
-        real(wp)                                        :: file_time, file_dt
+        real(wp)                                        :: file_time
         integer                                         :: file_num_procs, file_tot_part
         integer, dimension(:), allocatable              :: proc_bubble_counts
         real(wp), dimension(1:1,1:lag_io_vars)          :: dummy
@@ -1121,39 +1155,8 @@ contains
 
         if (.not. parallel_io) return
 
-        if (proc_rank == 0) then
-            call MPI_FILE_OPEN(MPI_COMM_SELF, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
-            call s_check_mpi_file_open(ierr, file_loc)
-
-            call MPI_FILE_READ(ifile, file_tot_part, 1, MPI_INTEGER, status, ierr)
-            call MPI_FILE_READ(ifile, file_time, 1, mpi_p, status, ierr)
-            call MPI_FILE_READ(ifile, file_dt, 1, mpi_p, status, ierr)
-            call MPI_FILE_READ(ifile, file_num_procs, 1, MPI_INTEGER, status, ierr)
-
-            call MPI_FILE_CLOSE(ifile, ierr)
-        end if
-
-        call MPI_BCAST(file_tot_part, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
-        call MPI_BCAST(file_time, 1, mpi_p, 0, MPI_COMM_WORLD, ierr)
-        call MPI_BCAST(file_dt, 1, mpi_p, 0, MPI_COMM_WORLD, ierr)
-        call MPI_BCAST(file_num_procs, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+        call s_read_lag_restart_header(file_loc, file_tot_part, file_time, file_num_procs, proc_bubble_counts)
         time_real = file_time
-
-        allocate (proc_bubble_counts(file_num_procs))
-
-        if (proc_rank == 0) then
-            call MPI_FILE_OPEN(MPI_COMM_SELF, file_loc, MPI_MODE_RDONLY, mpi_info_int, ifile, ierr)
-            call s_check_mpi_file_open(ierr, file_loc)
-
-            ! Skip to processor counts position
-            disp = int(sizeof(file_tot_part) + 2*sizeof(file_time) + sizeof(file_num_procs), MPI_OFFSET_KIND)
-            call MPI_FILE_SEEK(ifile, disp, MPI_SEEK_SET, ierr)
-            call MPI_FILE_READ(ifile, proc_bubble_counts, file_num_procs, MPI_INTEGER, status, ierr)
-
-            call MPI_FILE_CLOSE(ifile, ierr)
-        end if
-
-        call MPI_BCAST(proc_bubble_counts, file_num_procs, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
 
         ! Set time variables from file
 
@@ -1184,8 +1187,7 @@ contains
             call s_check_mpi_file_open(ierr, file_loc)
 
             ! Skip extended header
-            disp = int(sizeof(file_tot_part) + 2*sizeof(file_time) + sizeof(file_num_procs) &
-                       & + file_num_procs*sizeof(proc_bubble_counts(1)), MPI_OFFSET_KIND)
+            disp = f_lag_restart_data_offset(file_num_procs)
             call MPI_FILE_SET_VIEW(ifile, disp, mpi_p, view, 'native', mpi_info_int, ierr)
 
             call MPI_FILE_READ_ALL(ifile, MPI_IO_DATA_lg_bubbles, lag_io_vars*nBub, mpi_p, status, ierr)
@@ -1247,8 +1249,7 @@ contains
             call s_check_mpi_file_open(ierr, file_loc)
 
             ! Skip extended header
-            disp = int(sizeof(file_tot_part) + 2*sizeof(file_time) + sizeof(file_num_procs) &
-                       & + file_num_procs*sizeof(proc_bubble_counts(1)), MPI_OFFSET_KIND)
+            disp = f_lag_restart_data_offset(file_num_procs)
             call MPI_FILE_SET_VIEW(ifile, disp, mpi_p, view, 'native', mpi_info_int, ierr)
 
             call MPI_FILE_READ_ALL(ifile, dummy, 0, mpi_p, status, ierr)
@@ -1468,9 +1469,9 @@ contains
         if (proc_rank == 0) then
             do i = 1, size(x_td)
                 if (i == size(x_td)) then
-                    write (211, '(F12.9,1X,F12.9,1X,I4)') x_td(i), y_td(i), size(x_td)
+                    write (intf_unit, '(F12.9,1X,F12.9,1X,I4)') x_td(i), y_td(i), size(x_td)
                 else
-                    write (211, '(F12.9,1X,F12.9,1X,F3.1)') x_td(i), y_td(i), 0._wp
+                    write (intf_unit, '(F12.9,1X,F12.9,1X,F3.1)') x_td(i), y_td(i), 0._wp
                 end if
             end do
         end if
@@ -1558,7 +1559,7 @@ contains
 
         Elp = pres_av/Vl*Vb
         if (proc_rank == 0) then
-            write (251, '(10X, 8F24.8)') Elp, Egint, Elk, Egk, Et, Vb, Vl, MaxMa_glb
+            write (energy_unit, '(10X, 8F24.8)') Elp, Egint, Elk, Egk, Et, Vb, Vl, MaxMa_glb
         end if
 
     end subroutine s_write_energy_data_file
@@ -1800,14 +1801,14 @@ contains
     !> Close the interface data file.
     impure subroutine s_close_intf_data_file()
 
-        close (211)
+        close (intf_unit)
 
     end subroutine s_close_intf_data_file
 
     !> Close the energy data file.
     impure subroutine s_close_energy_data_file()
 
-        close (251)
+        close (energy_unit)
 
     end subroutine s_close_energy_data_file
 
@@ -1818,6 +1819,12 @@ contains
         if (n == 0) deallocate (out%q_root_sf)
         if (grid_geometry == 3) then
             deallocate (out%cyl_q_sf)
+        end if
+
+        if (precision == precision_single) then
+            deallocate (out%q_sf_s)
+            if (n == 0) deallocate (out%q_root_sf_s)
+            if (grid_geometry == 3) deallocate (out%cyl_q_sf_s)
         end if
 
         ! Deallocating spatial and data extents and also the variables for the offsets and the one bookkeeping the number of

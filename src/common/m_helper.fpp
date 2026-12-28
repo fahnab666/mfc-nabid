@@ -10,8 +10,8 @@ module m_helper
 
     use m_derived_types
     use m_global_parameters
-    use m_constants, only: BC_PERIODIC, seed_kind, ib_state_nfields
-    use m_helper_basic, only: f_is_finite_gpu
+    use m_constants, only: BC_PERIODIC, seed_kind, ib_state_nfields, down_sample_factor
+    use m_helper_basic, only: f_is_finite_gpu, f_is_default, f_cart_to_cyl
     use ieee_arithmetic  !< For checking NaN
 
     implicit none
@@ -21,7 +21,8 @@ module m_helper
         & s_simpson, s_transcoeff, s_int_to_str, s_transform_vec, s_transform_triangle, s_transform_model, s_swap, f_cross, &
         & f_create_transform_matrix, f_create_bbox, s_print_2D_array, f_xor, f_logical_to_int, associated_legendre, real_ylm, &
         & double_factorial, factorial, f_cut_on, f_cut_off, s_downsample_data, s_upsample_data, s_cross_product, f_unit_vector, &
-        & s_prng, modmul, s_prng_splitmix32, f_local_rank_owns_location, s_locate_cell, s_sort_int_key_value, f_finite_vec
+        & s_prng, modmul, s_prng_splitmix32, f_local_rank_owns_location, s_locate_cell, s_sort_int_key_value, f_finite_vec, &
+        & f_num_cloud_particles, f_particle_cloud_index, f_cloud_particle_density
 
 contains
 
@@ -101,11 +102,10 @@ contains
             ! Compute quadrature weights and nodes for polydisperse simulations
             if (nb > 1) then
                 call s_simpson(weight, R0)
-            else if (nb == 1) then
+            else
+                ! nb == 1 (nb < 1 is rejected by case_validator.py)
                 R0 = 1._wp
                 weight = 1._wp
-            else
-                stop 'Invalid value of nb'
             end if
             R0 = R0*bub_pp%R0ref
         end if
@@ -634,7 +634,7 @@ contains
     elemental function double_factorial(n_in) result(R_result)
 
         integer, intent(in)      :: n_in
-        integer, parameter       :: int64_kind = selected_int_kind(18)  !< 18 bytes for 64-bit integer
+        integer, parameter       :: int64_kind = selected_int_kind(18)  !< kind holding >= 18 decimal digits (64-bit integer)
         integer(kind=int64_kind) :: R_result
         integer                  :: i
 
@@ -646,7 +646,7 @@ contains
     elemental function factorial(n_in) result(R_result)
 
         integer, intent(in)      :: n_in
-        integer, parameter       :: int64_kind = selected_int_kind(18)  !< 18 bytes for 64-bit integer
+        integer, parameter       :: int64_kind = selected_int_kind(18)  !< kind holding >= 18 decimal digits (64-bit integer)
         integer(kind=int64_kind) :: R_result
         integer                  :: i
 
@@ -700,13 +700,13 @@ contains
         integer                :: ix, iy, iz, x_id, y_id, z_id
         integer, intent(inout) :: m_ds, n_ds, p_ds, m_glb_ds, n_glb_ds, p_glb_ds
 
-        m_ds = int((m + 1)/3) - 1
-        n_ds = int((n + 1)/3) - 1
-        p_ds = int((p + 1)/3) - 1
+        m_ds = int((m + 1)/down_sample_factor) - 1
+        n_ds = int((n + 1)/down_sample_factor) - 1
+        p_ds = int((p + 1)/down_sample_factor) - 1
 
-        m_glb_ds = int((m_glb + 1)/3) - 1
-        n_glb_ds = int((n_glb + 1)/3) - 1
-        p_glb_ds = int((p_glb + 1)/3) - 1
+        m_glb_ds = int((m_glb + 1)/down_sample_factor) - 1
+        n_glb_ds = int((n_glb + 1)/down_sample_factor) - 1
+        p_glb_ds = int((p_glb + 1)/down_sample_factor) - 1
 
         do l = -1, p_ds + 1
             do k = -1, n_ds + 1
@@ -792,20 +792,22 @@ contains
 #ifdef MFC_MPI
         if (num_procs > 1) then
             projected_location(:) = location(:)
+            ! 3D cylindrical: a body is placed in Cartesian space, the ranks own (x, r, theta) ranges
+            if (cyl_coord .and. p > 0) projected_location = f_cart_to_cyl(location)
 
             ! catch the edge case where the location lies just outside the computational domain
             #:for X, ID, DIM in [('x', 1, 'm'), ('y', 2, 'n'), ('z', 3, 'p')]
                 if (num_dims >= ${ID}$) then
                     if (ib_bc_${X}$%beg /= BC_PERIODIC) then
                         ! if it is outside the domain in one direction, project it somewhere inside so at least one rank owns it
-                        if (location(${ID}$) < glb_bounds_in(${ID}$)%beg) then
+                        if (projected_location(${ID}$) < glb_bounds_in(${ID}$)%beg) then
                             projected_location(${ID}$) = glb_bounds_in(${ID}$)%beg
-                        else if (glb_bounds_in(${ID}$)%end < location(${ID}$)) then
+                        else if (glb_bounds_in(${ID}$)%end < projected_location(${ID}$)) then
                             projected_location(${ID}$) = glb_bounds_in(${ID}$)%end - 1.0e-10_wp
                         end if
                     else
                         ! a periodic image (e.g. the contact point of a pair across the edge) is owned where it wraps to
-                        projected_location(${ID}$) = glb_bounds_in(${ID}$)%beg + modulo(location(${ID}$) &
+                        projected_location(${ID}$) = glb_bounds_in(${ID}$)%beg + modulo(projected_location(${ID}$) &
                                            & - glb_bounds_in(${ID}$)%beg, glb_bounds_in(${ID}$)%end - glb_bounds_in(${ID}$)%beg)
                     end if
                     owns_location = owns_location .and. ${X}$_cb(-1) <= projected_location(${ID}$) &
@@ -816,6 +818,49 @@ contains
 #endif
 
     end function f_local_rank_owns_location
+
+    !> Total requested particle count over the clouds of one particle_type.
+    pure function f_num_cloud_particles(particle_type) result(num_particles)
+
+        integer, intent(in) :: particle_type
+        integer             :: num_particles
+
+        num_particles = sum(particle_cloud(1:num_particle_clouds)%num_particles, &
+                            & mask=particle_cloud(1:num_particle_clouds)%particle_type == particle_type)
+
+    end function f_num_cloud_particles
+
+    !> Cloud holding the particle_index-th particle of particle_type, in generation order; 0 past the last
+    pure function f_particle_cloud_index(particle_index, particle_type) result(cloud_idx)
+
+        integer, intent(in) :: particle_index, particle_type
+        integer             :: cloud_idx, index_in_cloud
+
+        index_in_cloud = particle_index
+        do cloud_idx = 1, num_particle_clouds
+            if (particle_cloud(cloud_idx)%particle_type /= particle_type) cycle
+            if (index_in_cloud <= particle_cloud(cloud_idx)%num_particles) return
+            index_in_cloud = index_in_cloud - particle_cloud(cloud_idx)%num_particles
+        end do
+        cloud_idx = 0
+
+    end function f_particle_cloud_index
+
+    !> Density of the EL cloud that generated EL input-file row input_row, or default_density if no cloud sets one
+    pure function f_cloud_particle_density(input_row, default_density) result(density)
+
+        integer, intent(in)  :: input_row
+        real(wp), intent(in) :: default_density
+        real(wp)             :: density
+        integer              :: cloud_idx, el_particle_type
+
+        density = default_density
+        el_particle_type = merge(PARTICLE_TYPE_EL_BUBBLE, PARTICLE_TYPE_EL_PARTICLE, bubbles_lagrange)
+        cloud_idx = f_particle_cloud_index(input_row, el_particle_type)
+        if (cloud_idx == 0) return
+        if (.not. f_is_default(particle_cloud(cloud_idx)%density)) density = particle_cloud(cloud_idx)%density
+
+    end function f_cloud_particle_density
 
     !> Locate the cell holding pos by bisection on the cell boundaries, and its computational coordinates scoord (cell index plus
     !! the fraction of the cell width). Positions beyond the buffer region clamp to its edge cell.

@@ -1,8 +1,6 @@
 @page expectedPerformance Performance
 
-# Performance
-
-This page covers how to achieve maximum performance with MFC, including optimization techniques and benchmark results across various hardware platforms.
+This page covers optimization techniques for maximum performance with MFC and benchmark results across hardware platforms.
 
 ---
 
@@ -12,7 +10,7 @@ This page covers how to achieve maximum performance with MFC, including optimiza
 
 The single most impactful optimization is **case optimization**, which can provide **up to 10x speedup** for both CPU and GPU runs.
 
-Case optimization works by hard-coding your simulation parameters at compile time, enabling aggressive compiler optimizations (loop unrolling, constant propagation, dead code elimination).
+Case optimization hard-codes your simulation parameters at compile time, which enables aggressive compiler optimizations (loop unrolling, constant propagation, dead code elimination).
 
 **Basic usage:**
 ```shell
@@ -86,16 +84,15 @@ Before running large simulations:
 
 ## Benchmark Results
 
-MFC has been benchmarked on several CPUs and GPU devices.
-This section summarizes these results.
+This section summarizes the results of benchmarking MFC on several CPUs and GPU devices.
 
 ### Figure of merit: Grind time performance
 
-The following table outlines observed performance as nanoseconds per grid point (ns/gp) per equation (eq) per right-hand side (rhs) evaluation (lower is better), also known as the grind time.
+The following table outlines the observed grind time, which is the performance in nanoseconds per grid point (ns/gp) per equation (eq) per right-hand side (rhs) evaluation (lower is better).
 We solve an example 3D, inviscid, 5-equation model problem with two advected species (8 PDEs) and 8M grid points (158-cubed uniform grid).
 The numerics are WENO5 finite volume reconstruction and HLLC approximate Riemann solver.
 This case is located in `examples/3D_performance_test`.
-You can run it via `./mfc.sh run -n <num_processors> -j $(nproc) ./examples/3D_performance_test/case.py -t pre_process simulation --case-optimization` for CPU cases right after building MFC, which will build an optimized version of the code for this case then execute it.
+You can run it via `./mfc.sh run -n <num_processors> -j $(nproc) ./examples/3D_performance_test/case.py -t pre_process simulation --case-optimization` for CPU cases right after building MFC, which will build an optimized version of the code for this case and then execute it.
 For benchmarking GPU devices, you will likely want to use `-n <num_gpus>` where `<num_gpus>` should likely be `1`.
 If the above does not work on your machine, see the rest of this documentation for other ways to use the `./mfc.sh run` command.
 
@@ -103,11 +100,11 @@ Results are for MFC v4.9.3 (July 2024 release), though numbers have not changed 
 Similar performance is also seen for other problem configurations, such as the Euler equations (4 PDEs).
 All results are for the compiler that gave the best performance.
 Note:
-* CPU results may be performed on CPUs with more cores than reported in the table; we report results for the best performance given the full processor die by checking the performance for different core counts on that device. CPU results are the best performance we achieved using a single socket (or die).
-* GPU results are for a single GPU device. For single-precision (SP) GPUs, we performed computation in double-precision via conversion in compiler/software; these numbers are _not_ for single-precision computation. AMD MI250X and MI300A GPUs have multiple compute dies per socket; we report results for one _GCD_* for the MI250X and the entire APU (6 XCDs) for MI300A, though one can quickly estimate full device runtime by dividing the grind time number by the number of GCDs on the device (the MI250X has 2 GCDs). We gratefully acknowledge the permission of LLNL, HPE/Cray, and AMD for permission to release MI300A performance numbers.
+* CPU results may be performed on CPUs with more cores than reported in the table. We report results for the best performance given the full processor die by checking the performance for different core counts on that device. CPU results are the best performance we achieved using a single socket (or die).
+* GPU results are for a single GPU device. For single-precision (SP) GPUs, we performed computation in double-precision via conversion in compiler/software. These numbers are _not_ for single-precision computation. AMD MI250X and MI300A GPUs have multiple compute dies per socket, for which we report results for one _GCD_\* of the MI250X and the entire APU (6 XCDs) of the MI300A. However, one can quickly estimate full device runtime by dividing the grind time number by the number of GCDs on the device (the MI250X has 2 GCDs). We gratefully acknowledge LLNL, HPE/Cray, and AMD for permission to release MI300A performance numbers.
 
 | Hardware                  | Details                   | Type          | Usage        | Grind Time [ns]  | Compiler             | Computer     |
-| ---:                      | ----:                     | ----:         | ----:        | ----:            | :---                 | :---         | 
+| :---                      | :---                      | :---          | :---         | ----:            | :---                 | :---         |
 | NVIDIA GH200              | GPU only                  | APU           | 1 GPU        | 0.32             | NVHPC 24.1           | GT Rogues Gallery  |
 | NVIDIA H100 SXM5          |                           | GPU           | 1 GPU        | 0.38             | NVHPC 24.5           | GT ICE      |
 | NVIDIA H100 PCIe          |                           | GPU           | 1 GPU        | 0.45             | NVHPC 24.5           | GT Rogues Gallery  |
@@ -115,7 +112,7 @@ Note:
 | NVIDIA A100               |                           | GPU           | 1 GPU        | 0.62             | NVHPC 22.11          | GT Phoenix  |
 | NVIDIA V100               |                           | GPU           | 1 GPU        | 0.99             | NVHPC 22.11          | GT Phoenix  |
 | NVIDIA A30                |                           | GPU           | 1 GPU        | 1.1              | NVHPC 24.1           | GT Rogues Gallery  |
-| AMD MI250X                |                           | GPU           | 1 _GCD_*     | 1.1              | CCE 16.0.1           | OLCF Frontier  |
+| AMD MI250X                |                           | GPU           | 1 _GCD_\*     | 1.1              | CCE 16.0.1           | OLCF Frontier  |
 | AMD EPYC 9965             | Turin, Zen5c              | CPU           | 192 cores    | 1.2              | AOCC 5.0.0           | AMD Volcano    |
 | AMD MI100                 |                           | GPU           | 1 GPU        | 1.4              | CCE 16.0.1           | Cray internal system |
 | AMD EPYC 9755             | Turin, Zen5               | CPU           | 128 cores    | 1.4              | AOCC 5.0.0           | AMD Volcano    |
@@ -160,7 +157,7 @@ Note:
 | Intel Xeon E7-4850V3      | Haswell                   | CPU           | 14 cores     | 34               | GNU 9.4.0            | GT CSE Internal  |
 | Fujitsu A64FX             | Arm                       | CPU           | 48 cores     | 63               | GNU 13.2.0           | SBU Ookami |
 
-__All grind times are in nanoseconds (ns) per grid point (gp) per equation (eq) per right-hand side (rhs) evaluation, so X ns/gp/eq/rhs. Lower is better.__
+All grind times are in nanoseconds (ns) per grid point (gp) per equation (eq) per right-hand side (rhs) evaluation (X ns/gp/eq/rhs). Lower is better.
 
 ## Weak scaling
 
@@ -172,8 +169,52 @@ MFC weak scales on multiple exascale GPU platforms with high efficiency:
 - **LLNL El Capitan**: AMD MI300A APUs
 - **OLCF Frontier**: AMD MI250X GPUs (65,536 GCDs, 87% of the machine, 96% efficiency)
 - **CSCS Alps**: NVIDIA GH200 GPUs
+- **ALCF Aurora**: Intel Data Center GPU Max 1550 (61,440 GPUs, 96% of the machine, 95% efficiency; see below)
 
-<img src="../res/weakScaling/weakscaling-dark.png" style="width:60%; border-radius: 10pt"/>
+\htmlonly
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../res/weakScaling/weakscaling-dark.svg"/>
+  <source media="(prefers-color-scheme: light)" srcset="../res/weakScaling/weakscaling.svg"/>
+  <img src="../res/weakScaling/weakscaling.svg" alt="Weak scaling on El Capitan, Frontier, Alps, and Aurora" style="width:60%"/>
+</picture>
+\endhtmlonly
+
+### Intel Data Center GPU Max 1550 (ALCF Aurora)
+
+MFC weak scales to 10,240 Aurora nodes (61,440 GPUs, about 96% of the machine) with 95% efficiency relative to 8 nodes.
+The largest run has 972 billion grid cells (12047 x 10039 x 8031).
+
+The case is `examples/scaling/benchmark.py` (3D, two-fluid 5-equation model, WENO5, HLLC) with `--case-optimization`, 20 time steps, one MPI rank per GPU (six per node, `ZE_FLAT_DEVICE_HIERARCHY=COMPOSITE`), built with ifx 2026.1 (`--gpu mp`) and run with Aurora's MPICH 5.0.
+Time per right-hand-side evaluation (s/rhs, the maximum over ranks, from `time_data.dat`) should stay constant; efficiency is the 8-node time divided by the time at N nodes.
+The base is 8 nodes rather than 1 so that every rank exchanges halos with ranks on other nodes, as at scale.
+Each run writes its case directory, restart data included, to node-local `/tmp` with ``file_per_process = 'T'``.
+GPU-aware MPI (``rdma_mpi = 'T'``) and host-staged MPI (``rdma_mpi = 'F'``) are both shown.
+
+Results are for 16M grid cells per GPU (`--scaling weak --memory 32`):
+
+| Nodes | GPUs | Grid cells | GPU-aware s/rhs | Efficiency | Host-staged s/rhs | Efficiency |
+| ----: | ----: | ----: | ----: | ----: | ----: | ----: |
+| 8 | 48 | 0.76B | 0.0908 | 100% | 0.0977 | 100% |
+| 16 | 96 | 1.5B | 0.0916 | 99% | 0.1001 | 98% |
+| 64 | 384 | 6.1B | 0.0943 | 96% | | |
+| 256 | 1,536 | 24B | 0.0949 | 96% | 0.0984 | 99% |
+| 512 | 3,072 | 49B | 0.0955 | 95% | 0.0988 | 99% |
+| 1,024 | 6,144 | 97B | 0.0949 | 96% | 0.0997 | 98% |
+| 2,048 | 12,288 | 194B | 0.0953 | 95% | 0.1026 | 95% |
+| 4,096 | 24,576 | 389B | 0.0956 | 95% | 0.1034 | 95% |
+| 8,192 | 49,152 | 777B | 0.0958 | 95% | | |
+| 10,240 | 61,440 | 972B | 0.0960 | 95% | 0.1025 | 95% |
+
+The 8- and 16-node times are the mean of two runs, which differed by less than 1%.
+The 4,096-node GPU-aware time is the faster of two runs in the same job; the other took 0.0963 s/rhs (94%).
+From 8 to 10,240 nodes the median rank's time grows only 2% with GPU-aware MPI (0.0896 to 0.0910 s/rhs) and not at all with host-staged MPI.
+Most of the efficiency loss is the spread across GPUs: the slowest rank, which sets the pace, is 1-2% behind the median at 8 nodes and 4-8% behind at 4,096 nodes and above.
+From 2,048 to 10,240 nodes the efficiency changes by less than 1%.
+GPU-aware MPI is 3-9% faster than host-staged MPI.
+On Intel GPUs, MFC pads GPU-aware MPI halo messages to a multiple of 64 KiB: Aurora's MPICH crashes (an `ofi_pipeline.c` assertion in `MPI_Waitall`) when the last 1 MiB pipeline chunk of a device message is only a few KiB, which uneven domain decompositions produce.
+At 4,096 nodes, ROMIO's collective read of the grid files (`MPI_File_read_all` in `s_read_parallel_grid_data_files`) stalled for more than 10 minutes; at 2,048 nodes pre-processing took 14 s.
+With the case directory on node-local storage, every rank can read its own copy: put `romio_cb_read disable` in a file and point the `ROMIO_HINTS` environment variable at it.
+Pre-processing at 4,096 nodes then took 16 s.
 
 ### NVIDIA V100 GPU (historical)
 
@@ -193,9 +234,8 @@ Strong scaling results are obtained by keeping the problem size constant and inc
 
 ### NVIDIA V100 GPU
 
-The base case utilizes 8 GPUs with one MPI process per GPU for these tests.
-The performance is analyzed at two problem sizes: 16M and 64M grid points.
-The "base case" uses 2M and 8M grid points per process.
+For these tests, the base case uses 8 GPUs with one MPI process per GPU.
+The performance is analyzed at two problem sizes, 16M and 64M grid points, for which the "base case" uses 2M and 8M grid points per process.
 
 #### 16M Grid Points
 
@@ -206,6 +246,6 @@ The "base case" uses 2M and 8M grid points per process.
 
 ### IBM Power9 CPU
 
-CPU strong scaling tests are done with problem sizes of 16, 32, and 64M grid points, with the base case using 2, 4, and 8M cells per process.
+CPU strong scaling tests are done with problem sizes of 16, 32, and 64M grid points, for which the base case uses 2, 4, and 8M cells per process.
 
 <img src="../res/strongScaling/cpuStrongScaling.svg" style="width: 50%; border-radius: 10pt"/>

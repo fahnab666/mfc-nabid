@@ -94,7 +94,7 @@ jobs:
             name: Oak Ridge | Frontier (CCE)
             group: phoenix
             labels: frontier
-            flag: f
+            flag: fcce
             device: gpu
             interface: acc
             build_script: "bash .github/workflows/frontier/build.sh gpu acc"
@@ -102,7 +102,7 @@ jobs:
             name: Oak Ridge | Frontier (CCE)
             group: phoenix
             labels: frontier
-            flag: f
+            flag: fcce
             device: gpu
             interface: omp
             build_script: "bash .github/workflows/frontier/build.sh gpu omp"
@@ -110,7 +110,7 @@ jobs:
             name: Oak Ridge | Frontier (AMD)
             group: phoenix
             labels: frontier
-            flag: famd
+            flag: f
             device: gpu
             interface: omp
             build_script: "bash .github/workflows/frontier_amd/build.sh gpu omp"
@@ -224,7 +224,7 @@ jobs:
             pr/bench-${{ matrix.device }}-${{ matrix.interface }}.yaml
             pr/bench-${{ matrix.device }}-${{ matrix.interface }}.gpu
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 90
 
       # A pull request's numbers and master's, for the comment bench-comment.yml posts.
       - name: Archive Comparison
@@ -236,7 +236,7 @@ jobs:
             pr/bench-${{ matrix.device }}-${{ matrix.interface }}.yaml
             master/bench-${{ matrix.device }}-${{ matrix.interface }}.yaml
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 90
 
       # All other runners (non-Phoenix) just run without special env
       - name: Archive Logs (Frontier)
@@ -283,6 +283,10 @@ jobs:
           echo '{}' > compare.json
           if [ -n "$BASE" ] && [ "$BASE" != "$GITHUB_SHA" ]; then
             gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$GITHUB_SHA" > compare.json || echo '{}' > compare.json
+            # Its files tell which MFC defaults changed since (each case's `dflt`).
+            git fetch --quiet --no-tags --depth=1 origin "$BASE" || BASE=""
+          else
+            BASE=""
           fi
           : > new.jsonl
           for dir in results/bench-result-*; do
@@ -290,7 +294,7 @@ jobs:
             IFS=- read -r cluster device interface <<<"${dir#results/bench-result-}"
             python3 .github/scripts/bench-record.py "$dir/bench-$device-$interface.yaml" \
               "$cluster" "$device" "$interface" "$GITHUB_SHA" "$date" "$subject" \
-              "$(head -n1 "$dir/bench-$device-$interface.gpu" 2>/dev/null)" compare.json >> new.jsonl || true
+              "$(head -n1 "$dir/bench-$device-$interface.gpu" 2>/dev/null)" compare.json "$BASE" >> new.jsonl || true
           done
           if [ ! -s new.jsonl ]; then echo "No benchmark results to record."; exit 0; fi
 

@@ -21,6 +21,7 @@ gam = "gam"
 Gam = "Gam"
 strang = "strang"
 Strang = "Strang"
+Strack = "Strack"     # Cundall & Strack (1979), soft-sphere collision model
 TKE = "TKE"
 HSA = "HSA"
 infp = "infp"
@@ -37,6 +38,8 @@ unknwn = "unknwn"     # typo for "unknown" - tests unknown param detection
 tru = "tru"           # typo for "true" in "when_tru" - tests dependency keys
 PNGs = "PNGs"
 arange = "arange"     # numpy function name, not a typo for "arrange"
+Comput = "Comput"     # journal abbreviation (J. Comput. Phys.)
+Numer = "Numer"       # journal abbreviation (Int. J. Numer. Meth. Fluids)
 lso = "lso"
 LSO = "LSO"
 

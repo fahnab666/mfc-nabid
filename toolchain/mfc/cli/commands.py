@@ -19,7 +19,24 @@ TARGET_NAMES = ["fftw", "hdf5", "silo", "lapack", "hipfort", "pre_process", "sim
 
 DEFAULT_TARGET_NAMES = ["pre_process", "simulation", "post_process"]
 
-TEMPLATE_NAMES = ["bridges2", "carpenter", "carpenter-cray", "default", "delta", "deltaai", "frontier", "hipergator", "nautilus", "oscar", "phoenix", "phoenix-bench", "santis", "tuo"]
+TEMPLATE_NAMES = [
+    "bridges2",
+    "carpenter",
+    "carpenter-cray",
+    "default",
+    "delta",
+    "deltaai",
+    "frontier",
+    "frontier_cce",
+    "hipergator",
+    "nautilus",
+    "oscar",
+    "phoenix",
+    "phoenix-bench",
+    "santis",
+    "tuo",
+    "tuo_cce",
+]
 
 GPU_OPTIONS = ["acc", "mp"]
 
@@ -394,7 +411,7 @@ TEST_COMMAND = Command(
         Argument(
             name="only",
             short="o",
-            help="Only run tests with specified properties.",
+            help="Only run tests with specified properties; a label written '!L' excludes cases with label L.",
             nargs="+",
             type=str,
             default=[],
@@ -902,10 +919,25 @@ AMR_CHECK_COMMAND = Command(
     arguments=[
         Argument(name="steps", help="Time steps to run.", type=int, default=1),
         Argument(name="tol", help="Largest relative difference allowed in the core.", type=float, default=1e-8),
+        Argument(
+            name="levels",
+            help="Static levels (amr_max_level): the uniform run is amr_ref_ratio^levels finer and the core is that of the "
+            "innermost block, at least the stencil reach of every level away from that level's coarse-fine edges.",
+            type=int,
+            default=1,
+        ),
+        Argument(
+            name="ic-on-blocks",
+            help="The blocks evaluate the initial condition on their own cells (e.g. patch_ib thermal_layer), so the saved level-0 "
+            "start is not a restriction of the fine one: skip that comparison.",
+            action=ArgAction.STORE_TRUE,
+            default=False,
+        ),
     ],
     examples=[
         Example("./mfc.sh amr_check case.py", "One step, default block (central half of the domain)"),
         Example("./mfc.sh amr_check case.py --steps 2 -- --gpu mp -n 2", "Two steps, forwarding options to run"),
+        Example("./mfc.sh amr_check case.py --levels 2", "A two-level static hierarchy against a uniform run 4x finer"),
     ],
 )
 
@@ -1110,7 +1142,7 @@ VIZ_COMMAND = Command(
                 "a range start:end:stride (e.g. 0:5000:500), "
                 "a comma list (e.g. 0,100,200), "
                 "an ellipsis list (e.g. 0,100,...,1000), "
-                "'last' (default — renders the final step only), or 'all'. "
+                "'last' (default: renders the final step only), or 'all'. "
                 "Use --list-steps to see available timesteps."
             ),
             type=str,
@@ -1347,10 +1379,10 @@ VIZ_COMMAND = Command(
         Example("./mfc.sh viz case_dir/", "Launch terminal UI (default mode)"),
         Example("./mfc.sh viz case_dir/ --list-steps", "Discover available timesteps"),
         Example("./mfc.sh viz case_dir/ --list-vars --step 0", "Discover available variables at step 0"),
-        Example("./mfc.sh viz case_dir/ --var pres --interactive", "Browser UI — scrub timesteps and switch vars"),
+        Example("./mfc.sh viz case_dir/ --var pres --interactive", "Browser UI: scrub timesteps and switch vars"),
         Example("./mfc.sh viz case_dir/ --var pres --step 1000 --png", "Save pressure PNG at step 1000"),
         Example("./mfc.sh viz case_dir/ --var pres --step 0:10000:500 --mp4", "Encode pressure MP4 from range"),
-        Example("./mfc.sh viz case_dir/ --step 0,100,200,...,1000 --png", "Render all steps 0–1000 as images"),
+        Example("./mfc.sh viz case_dir/ --step 0,100,200,...,1000 --png", "Render all steps 0-1000 as images"),
         Example("./mfc.sh viz case_dir/ --var pres --step 500 --slice-axis x --png", "3D: x-plane slice of pressure"),
     ],
     key_options=[

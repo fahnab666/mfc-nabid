@@ -26,6 +26,12 @@ jobs:
   lint-gate:
     name: Lint Gate
     runs-on: ubuntu-latest
+    # Job-level permissions replace the workflow default; issues/pull-requests: read let
+    # lint_docs.py --issues look up the state of issues the docs cite.
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     steps:
       - name: Clone
         uses: actions/checkout@v5
@@ -54,6 +60,11 @@ jobs:
 
       - name: Lint Docs
         run: python3 toolchain/mfc/lint_docs.py
+
+      - name: Lint Docs (closed issues described as open)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 toolchain/mfc/lint_docs.py --issues
 
       - name: Lint Parameter Docs
         run: python3 toolchain/mfc/lint_param_docs.py
@@ -157,7 +168,7 @@ jobs:
           ${{ fromJSON(format('[{0}{1}]',
           '{"os": "ubuntu", "mpi": "mpi", "precision": "single", "debug": "no-debug", "intel": false},
           {"nvhpc": "25.5",  "target": "cpu"}, {"nvhpc": "25.5", "target": "gpu-acc"}, {"nvhpc": "25.5", "target": "gpu-omp"},
-          {"nvhpc": "26.9",  "target": "cpu"}, {"nvhpc": "26.9", "target": "gpu-acc"}, {"nvhpc": "26.9", "target": "gpu-omp"}',
+          {"nvhpc": "26.11", "target": "cpu"}, {"nvhpc": "26.11", "target": "gpu-acc"}, {"nvhpc": "26.11", "target": "gpu-omp"}',
           github.event_name != 'pull_request' && ',
           {"nvhpc": "25.7",  "target": "cpu"}, {"nvhpc": "25.7", "target": "gpu-acc"}, {"nvhpc": "25.7", "target": "gpu-omp"},
           {"nvhpc": "25.9",  "target": "cpu"}, {"nvhpc": "25.9", "target": "gpu-acc"}, {"nvhpc": "25.9", "target": "gpu-omp"},
@@ -355,12 +366,24 @@ jobs:
             /bin/bash mfc.sh test -v --dry-run -j $(nproc) $MFC_NVHPC_TEST_FLAGS
           '
 
+      # Compile-only: these lanes never run the suite, so build two variants rather than every
+      # binary it runs (plain `test --dry-run --test-all` built 4-5 simulation variants per job,
+      # ~25-30 min each at -j 2). `mfc.sh build -i` requires --case-optimization, so the two
+      # variants are picked as test cases. The base build and a
+      # chemistry build with a surface mechanism (generated m_thermochem/m_surface_thermochem)
+      # compile every source file. The other variants differ only in a Fypp constant
+      # (any_state_dependent_eos, whose code the base build parses but eliminates) or in the
+      # generated mechanism; the cluster lanes, which run the suite, still build them.
       - name: Build (NVHPC GPU)
         if:   matrix.nvhpc && startsWith(matrix.target, 'gpu-')
         run: |
           docker exec nvhpc bash -c '
+            set -e
             source /etc/nvhpc-env.sh
-            /bin/bash mfc.sh test -v --dry-run -j 2 --test-all --gpu ${{ matrix.target == 'gpu-acc' && 'acc' || 'mp' }}
+            # 8EAC3DA7: 1D -> 1 Fluid(s) -> Viscous (base build)
+            # F52F0D4C: 2D -> Example -> ibm_reacting_surface (gas + surface mechanism)
+            /bin/bash mfc.sh test -v --dry-run -j 2 --test-all --gpu ${{ matrix.target == 'gpu-acc' && 'acc' || 'mp' }} \
+              --only 8EAC3DA7 F52F0D4C
           '
 
       # Case-optimized build guard.
@@ -456,6 +479,7 @@ jobs:
         run:  bash .github/workflows/${{ matrix.cluster }}/build.sh ${{ matrix.device }} ${{ matrix.interface }}
 
       - name: Build
+        id:   build
         run:  bash .github/scripts/cluster-lane.sh build ${{ matrix.device }} ${{ matrix.interface }} ${{ matrix.cluster }}
 
       - name: Test
@@ -465,6 +489,14 @@ jobs:
           SHARDS: ${{ needs.cluster-mode.outputs.mode == 'smoke' && ' ' || '1/2 2/2' }}
           MFC_TEST_EXTRA_OPTS: ${{ needs.cluster-mode.outputs.mode == 'smoke' && '--select-enforce --max-tests 120' || '' }}
         run:  bash .github/scripts/cluster-lane.sh test ${{ matrix.device }} ${{ matrix.interface }} ${{ matrix.cluster }} $SHARDS
+
+      - name: Check device heap allocations
+        # amdflang turns some Fortran temporaries in kernels into per-thread device heap allocations
+        # (gpuParallelization.md). Scans the built binaries' device code on the login node: no GPU, under a minute.
+        if:   ${{ !cancelled() && matrix.cluster == 'frontier_amd' && steps.build.outcome == 'success' }}
+        run:  |
+          . ./mfc.sh load -c f -m g
+          python3 .github/scripts/check-device-allocs.py --allowlist .github/scripts/device-alloc-allowlist.txt build/install
 
       - name: Cancel SLURM Jobs
         if: cancelled()
@@ -547,6 +579,7 @@ jobs:
         run:  bash .github/workflows/${{ matrix.cluster }}/build.sh ${{ matrix.device }} ${{ matrix.interface }}
 
       - name: Pre-Build (SLURM)
+        id:   prebuild
         if:   matrix.cluster == 'frontier_amd'
         # AMD flang case-opt builds are ~30 min/case, so one serial pre-build
         # job exceeds its walltime. Split the case list across three concurrent
@@ -582,6 +615,13 @@ jobs:
           rc=0
           for p in $pids; do wait "$p" || rc=1; done
           exit $rc
+
+      - name: Check device heap allocations
+        # As in the self job, for the case-optimized builds.
+        if:   ${{ !cancelled() && matrix.cluster == 'frontier_amd' && steps.prebuild.outcome == 'success' }}
+        run:  |
+          . ./mfc.sh load -c f -m g
+          python3 .github/scripts/check-device-allocs.py --allowlist .github/scripts/device-alloc-allowlist.txt build/install
 
       - name: Cancel SLURM Jobs
         if: cancelled()

@@ -8,9 +8,11 @@ exercises configurations that are meant to pass).
 """
 
 import fnmatch
+import math
 import unittest
 
 from .case_validator import AMR_VETTED_FLAGS, CaseConstraintError, CaseValidator, _logical_switch_names, amr_unvetted_flags, apply_amr_defaults, validate_case_constraints
+from .params.definitions import CONSTRAINTS
 
 # A minimal 1D case that passes simulation validation.
 BASE = {
@@ -206,8 +208,8 @@ class TestMeanPressureGradient(ConstraintTestCase):
     def test_accepts_ib(self):
         self.assertAccepts({**BASE, **CYLINDER, "mean_dpdx(1)": -1.0})
 
-    def test_rejects_amr(self):
-        self.assertRejects({**BASE, "amr": "T", "mean_dpdx(1)": -1.0}, "have not been validated with amr")
+    def test_allows_amr_with_ib(self):
+        self.assertNotIn("do not support ib", self.errors_for({**BASE, **CYLINDER, "amr": "T", "mean_dpdx(1)": -1.0}))
 
     def test_rejects_missing_gain(self):
         self.assertRejects({**BASE, "mean_mflux(1)": 1.0}, "mean_dpdx_gain must be set")
@@ -256,8 +258,11 @@ class TestMeanTemperatureSource(ConstraintTestCase):
     def test_accepts_ib(self):
         self.assertAccepts({**self.PERIODIC, **CYLINDER, "mean_qdot": 1.0e6})
 
-    def test_rejects_amr(self):
-        self.assertRejects({**self.PERIODIC, "amr": "T", "mean_qdot": 1.0e6}, "mean_qdot/mean_temp have not been validated with amr")
+    def test_allows_amr_with_ib(self):
+        self.assertNotIn("do not support ib", self.errors_for({**self.PERIODIC, **CYLINDER, "amr": "T", "mean_qdot": 1.0e6}))
+
+    def test_allows_amr_with_wall(self):
+        self.assertNotIn("mean_temp_wall does not support amr", self.errors_for({**self.WALL_CHANNEL, "amr": "T"}))
 
     def test_rejects_missing_gain(self):
         self.assertRejects({**self.PERIODIC, "mean_temp": 1500.0}, "mean_temp_gain must be set")
@@ -506,6 +511,58 @@ class TestSurfaceTensionRiemannSolver(ConstraintTestCase):
         self.assertNotIn(self.MSG, self.errors_for({**self.CASE, "riemann_solver": 2}))
 
 
+class TestSurfaceTensionBalancedForce(ConstraintTestCase):
+    """surface_tension_model = 2 runs only where its capillary pressure is carried through."""
+
+    MSG = "surface_tension_model = 2 (balanced-force CSF)"
+    CASE = {
+        **BASE_2D,
+        **{k: v for k, v in TWO_FLUID.items() if k not in BASE},
+        "num_fluids": 2,
+        "model_eqns": 2,
+        "riemann_solver": 2,
+        "wave_speeds": 1,
+        "surface_tension": "T",
+        "sigma": 1.0,
+        "surface_tension_model": 2,
+    }
+
+    def test_accepts_planar_five_equation(self):
+        self.assertAccepts(self.CASE)
+
+    def test_accepts_stress_model(self):
+        self.assertAccepts({**self.CASE, "model_eqns": 3, "surface_tension_model": 1})
+
+    def test_rejects(self):
+        for mods in ({"model_eqns": 3}, {"wave_speeds": 2}, {"bc_x%beg": -6}, {"alt_soundspeed": "T"}):
+            with self.subTest(mods=mods):
+                self.assertRejects({**self.CASE, **mods}, self.MSG)
+
+    def test_axisymmetric(self):
+        st = {k: self.CASE[k] for k in ("model_eqns", "riemann_solver", "wave_speeds", "surface_tension", "sigma", "surface_tension_model")}
+        self.assertAccepts({**CYL_2D, **st})
+        self.assertRejects({**CYL_3D, **st}, self.MSG)
+
+    def test_rejects_unknown_model(self):
+        self.assertNotEqual(self.errors_for({**self.CASE, "surface_tension_model": 3}), "")
+
+
+class TestCurvatureCap(ConstraintTestCase):
+    """curvature_cap caps the capillary force of either model, outside AMR and 3D cylindrical coordinates."""
+
+    CASE = {**TestSurfaceTensionBalancedForce.CASE, "curvature_cap": 0.5}
+
+    def test_accepts_both_models(self):
+        self.assertAccepts(self.CASE)
+        self.assertAccepts({**self.CASE, "surface_tension_model": 1})
+
+    def test_rejects(self):
+        st = {k: self.CASE[k] for k in ("model_eqns", "riemann_solver", "wave_speeds", "surface_tension", "sigma", "curvature_cap")}
+        for case, msg in (({**self.CASE, "curvature_cap": 0.0}, "curvature_cap must be positive"), ({**CYL_3D, **st}, "curvature_cap does not support 3D cylindrical")):
+            with self.subTest(msg=msg):
+                self.assertRejects(case, msg)
+
+
 class TestHllMethodTwoGeometry(ConstraintTestCase):
     MSG = "HLL Method 2 is not supported for 3D cylindrical geometry"
 
@@ -654,14 +711,50 @@ class TestAmrDefaults(unittest.TestCase):
         validate_case_constraints({**dyn, "amr_max_level": 2, "amr_snap": 0}, "simulation")
 
     def test_unsupported_physics_is_prohibited_under_amr(self):
-        for k in ("qbmm", "stretch_x", "cyl_coord", "relax"):
+        for k in ("stretch_x", "cyl_coord", "relax"):
             with self.assertRaises(CaseConstraintError, msg=k):
                 validate_case_constraints({**self.AMR, k: "T"}, "simulation")
+
+    def test_bubbles_euler_under_amr(self):
+        """Single-fluid Euler bubbles (polytropic or not, with adv_n, polydisperse or QBMM) are allowed; adap_dt, more than one
+        fluid, the quartic prolongation and immersed bodies are not."""
+        bub = {**self.AMR, "bubbles_euler": "T", "nb": 1, "bubble_model": 2, "polytropic": "T", "thermal": 3}
+        bub.update({"bub_pp%R0ref": 1.0, "bub_pp%p0ref": 1.0, "bub_pp%rho0ref": 1.0, "bub_pp%ss": 0.07, "bub_pp%pv": 0.02, "bub_pp%mu_l": 0.01})
+        bub.update({"bub_pp%gam_g": 1.4, "fluid_pp(1)%eos": 1, "fluid_pp(1)%pi_inf": 3515.0, "patch_icpp(1)%r0": 1.0, "patch_icpp(1)%v0": 0.0})
+        validate_case_constraints(bub, "simulation")
+        validate_case_constraints({**bub, "adv_n": "T"}, "simulation")
+        validate_case_constraints({**bub, "nb": 3, "polydisperse": "T", "poly_sigma": 0.3}, "simulation")
+        validate_case_constraints({**bub, "nb": 3, "qbmm": "T"}, "simulation")
+        validate_case_constraints({**bub, "nb": 3, "qbmm": "T", "polytropic": "F"}, "simulation")
+        validate_case_constraints({**bub, "polytropic": "F"}, "simulation")
+        for mods, msg in (
+            ({"adap_dt": "T"}, "does not support adap_dt"),
+            ({"num_fluids": 2, "mpp_lim": "T"}, "requires num_fluids = 1"),
+            ({"amr_prolong": 2}, "requires amr_prolong = 1"),
+            ({"ib": "T", "num_ibs": 1}, "does not support ib"),
+        ):
+            with self.assertRaises(CaseConstraintError, msg=str(mods)) as ctx:
+                validate_case_constraints({**bub, **mods}, "simulation")
+            self.assertIn(msg, str(ctx.exception))
+
+    def test_multilevel_block_pool(self):
+        """amr_max_level > 1 needs one pool slot per level, as the static builder's abort."""
+        ml = {**self.AMR, "amr_max_level": 3}
+        validate_case_constraints({**ml, "amr_max_blocks": 3}, "simulation")
+        with self.assertRaises(CaseConstraintError) as ctx:
+            validate_case_constraints({**ml, "amr_max_blocks": 2}, "simulation")
+        self.assertIn("needs amr_max_blocks >= amr_max_level", str(ctx.exception))
+
+    def test_surface_tension_on_two_levels(self):
+        st = {**self.AMR, "num_fluids": 2, "model_eqns": 3, "mpp_lim": "T", "riemann_solver": 2, "surface_tension": "T", "sigma": 1.0}
+        validate_case_constraints(st, "simulation")
+        validate_case_constraints({**st, "amr_regrid_int": 2, "amr_tag_eps": 0.01, "amr_max_level": 2, "amr_max_blocks": 8}, "simulation")
 
     def test_tag_var(self):
         validate_case_constraints({**self.AMR, "amr_tag_var": 2}, "simulation")
         validate_case_constraints({**self.AMR, "amr_tag_var": 3, "amr_tag_abs": "T"}, "simulation")
         validate_case_constraints({**self.AMR, "amr_tag_var": 4}, "simulation")
+        validate_case_constraints({**self.AMR, "amr_tag_var": 4, "model_eqns": 3, "num_fluids": 2, "mpp_lim": "T"}, "simulation")
         validate_case_constraints({**self.AMR, "amr_tag_var": 5, "n": 32, "bc_y%beg": -3, "bc_y%end": -3, "amr_block_beg(2)": 10, "amr_block_end(2)": 20}, "simulation")
         chem = {**self.AMR, "chemistry": "T", "cantera_file": "h2o2.yaml"}
         validate_case_constraints({**chem, "amr_tag_var": 6}, "simulation")
@@ -669,7 +762,7 @@ class TestAmrDefaults(unittest.TestCase):
         bads = (
             ({"amr_tag_var": 8}, "amr_tag_var must be"),
             ({"amr_tag_var": 3}, "requires amr_tag_abs = T"),
-            ({"amr_tag_var": 4, "model_eqns": 3}, "requires model_eqns = 2"),
+            ({"amr_tag_var": 4, "mhd": "T", "relativity": "T"}, "not available with relativity"),
             ({"amr_tag_var": 5}, "vanishes in 1D"),
             ({"amr_tag_var": 6}, "require chemistry"),
             ({"amr_tag_var": 7, "amr_tag_abs": "T"}, "require chemistry"),
@@ -688,6 +781,12 @@ class TestAmrDefaults(unittest.TestCase):
             validate_case_constraints({**sub, "time_stepper": 1}, "simulation")
         self.assertIn("amr_subcycle requires time_stepper = 2 or 3", str(ctx.exception))
 
+    def test_subcycle_any_ratio_and_depth(self):
+        sub = {**self.AMR, "amr_subcycle": "T", "amr_max_blocks": 8, "amr_block_beg(1)": 30, "amr_block_end(1)": 33}
+        validate_case_constraints({**sub, "amr_ref_ratio": 4, "amr_max_level": 2}, "simulation")
+        validate_case_constraints({**sub, "amr_max_level": 3}, "simulation")
+        validate_case_constraints({**sub, "amr_ref_ratio": 4, "amr_prolong": 2}, "simulation")
+
     def test_every_logical_switch_is_vetted_or_rejected(self):
         """A LOG parameter AMR_VETTED_FLAGS does not cover must make check_amr reject the case."""
         for name in sorted(_logical_switch_names()):
@@ -699,23 +798,80 @@ class TestAmrDefaults(unittest.TestCase):
                 self.assertIn("amr", str(ctx.exception))
 
     def test_ib_gates_under_amr(self):
-        """STL (2D and 3D), reacting and lumped surfaces, ib_surface_wrt and ib_heat_wrt are rejected; an analytic non-box body may regrid."""
+        """The flux wall with surface or heat output, the lumped wall or a regrid, and its port flow control, are rejected; STL bodies (static,
+        moving or regridded), an analytic non-box body that regrids, the isothermal wall, reacting or not, its thermal layer, the
+        surface energy balance, the lumped wall, the flux wall, ib_surface_wrt and ib_heat_wrt are allowed."""
         ib = {**self.AMR, **BASE_2D, "amr": "T", "amr_block_beg(2)": 10, "amr_block_end(2)": 30, "ib": "T", "num_ibs": 1, "fd_order": 2}
         ib.update({"patch_ib(1)%geometry": 2, "patch_ib(1)%x_centroid": 0.5, "patch_ib(1)%y_centroid": 0.5, "patch_ib(1)%radius": 0.1})
         validate_case_constraints(dict(ib), "simulation")
+        react = {"chemistry": "T", "cantera_file": "h2o2.yaml", "surface_cantera_file": "s.yaml", "surface_phase": "surf", "patch_ib(1)%surface_reaction": 1}
+        react.update({"patch_ib(1)%thermal_bc": 1, "patch_ib(1)%Twall": 1200.0})
+        validate_case_constraints({**ib, **react}, "simulation")
+        validate_case_constraints({**ib, "chemistry": "T", "cantera_file": "h2o2.yaml", "patch_ib(1)%thermal_bc": 1, "patch_ib(1)%Twall": 1200.0, "patch_ib(1)%thermal_layer": 1.0e-3}, "simulation")
+        validate_case_constraints({**ib, **react, "patch_ib(1)%thermal_bc": 2}, "simulation")
+        validate_case_constraints({**ib, **react, "ib_flux_wall": "T"}, "simulation")
+        port = {"ib_flux_wall": "T", "patch_ib(1)%v_blow": 0.05, "patch_ib(1)%inj_fluid": 1, "patch_ib(1)%inj_rho": 1.5, "patch_ib(1)%inj_radius": 0.06}
+        port.update({"patch_ib(1)%inj_center(1)": 0.1})
+        validate_case_constraints({**ib, **port}, "simulation")
         rejected = [
-            ({"patch_ib(1)%geometry": 5}, "STL-model geometry"),
-            ({"chemistry": "T", "cantera_file": "h2o2.yaml", "patch_ib(1)%thermal_bc": 1, "patch_ib(1)%Twall": 1200.0}, "thermal_bc or surface_reaction"),
-            ({"chemistry": "T", "cantera_file": "h2o2.yaml", "ib_surface_wrt": "T"}, "ib_surface_wrt"),
-            ({"chemistry": "T", "cantera_file": "h2o2.yaml", "ib_heat_wrt": "T"}, "ib_heat_wrt (not yet validated)"),
-            ({"patch_ib(1)%thermal_bc": 3, "patch_ib(1)%Twall": 600.0, "patch_ib(1)%rho_solid": 2000.0, "patch_ib(1)%cp_solid": 700.0}, "thermal_bc or surface_reaction"),
+            ({**port, "patch_ib(1)%inj_tau": 1.0e-3}, "patch_ib(1)%inj_tau is not supported with amr"),
+            ({**react, "ib_flux_wall": "T", "ib_surface_wrt": "T"}, "ib_flux_wall with amr does not support ib_surface_wrt or ib_heat_wrt"),
+            ({**port, "amr_regrid_int": 2, "amr_tag_eps": 0.01, "amr_buf": 2}, "ib_flux_wall with amr requires static blocks (amr_regrid_int = 0)"),
+            ({**react, "ib_mass_relax": 5}, "ib_mass_relax with amr does not support a reacting body"),
         ]
+        lumped = {**react, "patch_ib(1)%thermal_bc": 3, "patch_ib(1)%rho_solid": 2000.0, "patch_ib(1)%cp_solid": 700.0}
+        validate_case_constraints({**ib, **lumped, "ib_surface_wrt": "T", "ib_heat_wrt": "T"}, "simulation")
+        stl = {**ib, "patch_ib(1)%geometry": 5, "patch_ib(1)%model_id": 1, "num_stl_models": 1}
+        validate_case_constraints(stl, "simulation")
+        # STL bodies are bounded by the model's box, so they may move or regrid too
+        validate_case_constraints({**stl, "amr_regrid_int": 2, "amr_tag_eps": 0.01, "amr_buf": 2}, "simulation")
+        validate_case_constraints({**stl, "patch_ib(1)%moving_ibm": 1}, "simulation")
+        # the mass relaxation and the uncovered-cell fill act on the composite grid
+        validate_case_constraints({**ib, "patch_ib(1)%moving_ibm": 1, "ib_mass_relax": 5, "ib_uncover_fill": "T"}, "simulation")
+        validate_case_constraints({**ib, "patch_ib(1)%thermal_bc": 1, "patch_ib(1)%Twall": 1.5, "fluid_pp(1)%k_therm": 1.0e-3, "fluid_pp(1)%cv": 1.0}, "simulation")
+        validate_case_constraints({**ib, "chemistry": "T", "cantera_file": "h2o2.yaml", "patch_ib(1)%thermal_bc": 1, "patch_ib(1)%Twall": 1200.0}, "simulation")
         # analytic non-box bodies are bounded by their marker-drawing radius, so they may move or regrid
         validate_case_constraints({**ib, "patch_ib(1)%geometry": 6, "patch_ib(1)%length_x": 0.2, "patch_ib(1)%length_y": 0.1, "amr_regrid_int": 2, "amr_tag_eps": 0.01, "amr_buf": 2}, "simulation")
         for mods, msg in rejected:
             with self.assertRaises(CaseConstraintError, msg=str(mods)) as ctx:
                 validate_case_constraints({**ib, **mods}, "simulation")
             self.assertIn(msg, str(ctx.exception))
+
+    def test_multilevel_moving_ib_under_amr(self):
+        """A moving body at amr_max_level = 2 needs dynamic regrid: the static level-2 block is blind to the body."""
+        ib = {**self.AMR, **BASE_2D, "amr": "T", "amr_block_beg(2)": 10, "amr_block_end(2)": 30, "ib": "T", "num_ibs": 1, "fd_order": 2}
+        ib.update({"patch_ib(1)%geometry": 2, "patch_ib(1)%x_centroid": 0.5, "patch_ib(1)%y_centroid": 0.5, "patch_ib(1)%radius": 0.05})
+        ib.update({"patch_ib(1)%moving_ibm": 1, "amr_max_level": 2, "amr_max_blocks": 16})
+        validate_case_constraints({**ib, "amr_regrid_int": 2, "amr_tag_eps": 1.0e-4, "amr_buf": 2}, "simulation")
+        with self.assertRaises(CaseConstraintError) as ctx:
+            validate_case_constraints({**ib, "amr_regrid_int": 0}, "simulation")
+        self.assertIn("requires amr_regrid_int > 0", str(ctx.exception))
+
+    def test_subcycle_particle_cloud(self):
+        """A prescribed-motion cloud may subcycle; a force-driven one may not (its collisions run on the coarse stages)."""
+        ib = {**self.AMR, **BASE_2D, "amr": "T", "amr_block_beg(2)": 10, "amr_block_end(2)": 30, "ib": "T", "num_ibs": 0, "fd_order": 2}
+        ib.update({"num_particle_clouds": 1, "particle_cloud(1)%num_particles": 4, "particle_cloud(1)%radius": 0.01, "amr_subcycle": "T"})
+        ib.update({"particle_cloud(1)%packing_method": 1, "particle_cloud(1)%mass": 1.0})
+        validate_case_constraints({**ib, "particle_cloud(1)%moving_ibm": 1}, "simulation")
+        with self.assertRaises(CaseConstraintError) as ctx:
+            validate_case_constraints({**ib, "particle_cloud(1)%moving_ibm": 2}, "simulation")
+        self.assertIn("amr_subcycle does not support force-driven particle clouds", str(ctx.exception))
+
+    def test_subcycle_force_driven_ib(self):
+        """A force-driven body may subcycle: its step impulse takes the fine faces after the substeps."""
+        ib = {**self.AMR, **BASE_2D, "amr": "T", "amr_block_beg(2)": 10, "amr_block_end(2)": 30, "ib": "T", "num_ibs": 1, "fd_order": 2}
+        ib.update({"patch_ib(1)%geometry": 2, "patch_ib(1)%x_centroid": 0.5, "patch_ib(1)%y_centroid": 0.5, "patch_ib(1)%radius": 0.05})
+        validate_case_constraints({**ib, "amr_subcycle": "T", "patch_ib(1)%moving_ibm": 2, "patch_ib(1)%mass": 1.0}, "simulation")
+
+    def test_static_ib_nesting_depth(self):
+        """Static nesting with ib stops at level 2: deeper fixed insets do not track the body."""
+        ib = {**self.AMR, **BASE_2D, "amr": "T", "amr_block_beg(2)": 10, "amr_block_end(2)": 30, "ib": "T", "num_ibs": 1, "fd_order": 2}
+        ib.update({"patch_ib(1)%geometry": 2, "patch_ib(1)%x_centroid": 0.5, "patch_ib(1)%y_centroid": 0.5, "patch_ib(1)%radius": 0.05})
+        ib.update({"amr_max_blocks": 16, "amr_regrid_int": 0})
+        validate_case_constraints({**ib, "amr_max_level": 2}, "simulation")
+        with self.assertRaises(CaseConstraintError) as ctx:
+            validate_case_constraints({**ib, "amr_max_level": 3}, "simulation")
+        self.assertIn("with ib supports up to amr_max_level = 2", str(ctx.exception))
 
     def test_non_amr_untouched(self):
         q = dict(BASE)
@@ -934,6 +1090,8 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
     def case(self, **patch):
         p = {**BASE_2D, **self.IB}
         p.update({f"patch_ib(1)%{k}": v for k, v in patch.items()})
+        if patch.get("inj_radius", 0) > 0:
+            p.setdefault("patch_ib(1)%inj_center(1)", 0.1)  # a port needs an axis
         return p
 
     def test_ranges_are_enforced(self):
@@ -950,6 +1108,34 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**self.case(thermal_bc=1, Twall=1.0), **conducting, "num_fluids": 2}, "requires num_fluids = 1")
         self.assertRejects({**self.case(thermal_bc=2), **conducting}, "thermal_bc = 2 requires chemistry = T")
 
+    def test_an_injected_fluid_needs_a_blowing_5eq_or_6eq_surface(self):
+        """inj_fluid fills the port's ghost cells with that fluid at inj_rho, so it needs blowing, a density and the 5-eq model."""
+        two = {"num_fluids": 2, "model_eqns": 2}
+        ok = self.case(v_blow=1.0, inj_fluid=2, inj_rho=1000.0)
+        self.assertAccepts({**ok, **two})
+        self.assertAccepts({**ok, **two, "patch_ib(1)%slip": "T", "patch_ib(1)%inj_radius": 0.05, "patch_ib(1)%inj_center(1)": 0.1})
+        self.assertRejects({**ok, **two, "patch_ib(1)%inj_fluid": 3}, "inj_fluid must be in [1, num_fluids]")
+        self.assertRejects({**ok, **two, "patch_ib(1)%v_blow": 0.0}, "inj_fluid requires v_blow > 0")
+        self.assertRejects({**ok, **two, "patch_ib(1)%inj_rho": 0.0}, "inj_fluid requires inj_rho > 0")
+        self.assertAccepts({**ok, **two, "model_eqns": 3})
+        self.assertRejects({**ok, **two, "model_eqns": 1}, "inj_fluid requires model_eqns = 2 or 3")
+        self.assertRejects({**ok, **two, "chemistry": "T"}, "inj_fluid is not supported with chemistry")
+        self.assertRejects({**ok, **two, "surface_tension": "T"}, "not supported with bubbles_euler, surface_tension")
+
+    def test_an_injection_port_needs_blowing(self):
+        self.assertRejects(self.case(inj_radius=-1.0), "inj_radius must be >= 0")
+        self.assertRejects(self.case(inj_radius=0.05), "inj_radius > 0 requires v_blow > 0")
+        self.assertAccepts(self.case(inj_radius=0.05, v_blow=1.0))
+        self.assertRejects({**self.case(inj_radius=0.05, v_blow=1.0), "patch_ib(1)%inj_center(1)": 0.0}, "requires a nonzero inj_center")
+
+    def test_a_port_profile_or_swirl_needs_a_port(self):
+        port = self.case(inj_radius=0.05, v_blow=1.0)
+        self.assertAccepts({**port, "patch_ib(1)%inj_profile": 1})
+        self.assertRejects({**port, "patch_ib(1)%inj_profile": 3}, "inj_profile must be 0, 1 or 2")
+        self.assertRejects({**self.case(v_blow=1.0), "patch_ib(1)%inj_profile": 2}, "inj_profile requires inj_radius > 0")
+        self.assertRejects({**self.case(v_blow=1.0), "patch_ib(1)%inj_swirl": 1.0}, "inj_swirl requires inj_radius > 0")
+        self.assertRejects({**port, "patch_ib(1)%inj_swirl": 1.0}, "inj_swirl requires a 3D case")
+
     def test_a_thermal_condition_on_an_injecting_surface_is_refused(self):
         """An injecting surface bypasses the reconstruction entirely, so the two cannot combine."""
         self.assertRejects(
@@ -964,16 +1150,34 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**self.case(thermal_bc=1, Twall=9000.0), "chemistry": "T"}, "Twall must be within")
         self.assertAccepts({**self.case(thermal_bc=1, Twall=210.0), "chemistry": "T"})
 
-    def test_a_thermal_layer_needs_a_prescribed_wall_on_a_circle_or_sphere(self):
+    def test_a_thermal_layer_needs_a_thermal_wall_on_a_circle_or_sphere(self):
         hot = {**self.case(thermal_bc=1, Twall=1200.0, thermal_layer=1.0e-3), "chemistry": "T"}
         self.assertAccepts(hot)
-        self.assertRejects({**self.case(thermal_layer=1.0e-3), "chemistry": "T"}, "thermal_layer > 0 requires thermal_bc = 1 or 3")
+        self.assertRejects({**self.case(thermal_layer=1.0e-3), "chemistry": "T"}, "thermal_layer > 0 requires thermal_bc = 1, 2 or 3")
         lumped = {**self.case(thermal_bc=3, Twall=300.0, rho_solid=1800.0, cp_solid=700.0, thermal_layer=1.0e-3), "chemistry": "T"}
         self.assertAccepts(lumped)
         conducting = {"fluid_pp(1)%k_therm": 1.0e-3, "fluid_pp(1)%cv": 1.0}
         self.assertRejects({**self.case(thermal_bc=1, Twall=300.0, thermal_layer=1.0e-3), **conducting}, "thermal_layer > 0 requires chemistry = T")
         self.assertRejects({**hot, "patch_ib(1)%geometry": 3, "patch_ib(1)%length_x": 0.1, "patch_ib(1)%length_y": 0.1}, "requires a circle (geometry 2) or sphere")
         self.assertRejects({**hot, "patch_ib(1)%thermal_layer": -1.0}, "thermal_layer must be >= 0")
+
+    def test_a_bc2_thermal_layer_needs_a_valid_reference_temperature(self):
+        circle = {**self.case(thermal_bc=2, surface_reaction=1), "chemistry": "T", "cantera_file": "h2o2.yaml", "surface_cantera_file": "s.yaml", "surface_phase": "surf"}
+        sphere = {**circle, **TestCylinderAxis.BASE_3D, "patch_icpp(1)%geometry": 9, "patch_ib(1)%geometry": 8, "patch_ib(1)%z_centroid": 0.5}
+        for stage in ("pre_process", "simulation"):
+            for body in (circle, sphere):
+                for twall in (200.0, 1200.0, 5000.0):
+                    with self.subTest(stage=stage, geometry=body["patch_ib(1)%geometry"], twall=twall):
+                        validate_case_constraints({**body, "patch_ib(1)%thermal_layer": 1.0e-3, "patch_ib(1)%Twall": twall}, stage)
+            layer = {**circle, "patch_ib(1)%thermal_layer": 1.0e-3}
+            for twall in (None, 0.0, 199.0, 5001.0, math.nan, math.inf, -math.inf):
+                with self.subTest(stage=stage, twall=twall), self.assertRaisesRegex(CaseConstraintError, "Twall must be finite and within"):
+                    validate_case_constraints(layer if twall is None else {**layer, "patch_ib(1)%Twall": twall}, stage)
+            zero_layer = {**circle, "patch_ib(1)%thermal_layer": 0.0}
+            validate_case_constraints(zero_layer, stage)
+            validate_case_constraints({**zero_layer, "patch_ib(1)%Twall": 100.0}, stage)
+            with self.assertRaisesRegex(CaseConstraintError, "thermal_bc = 2 requires surface_reaction = 1"):
+                validate_case_constraints({**layer, "patch_ib(1)%Twall": 1200.0, "patch_ib(1)%surface_reaction": 0}, stage)
 
     def test_surface_output_needs_chemistry(self):
         self.assertRejects({**self.case(thermal_bc=1, Twall=1200.0), "ib_surface_wrt": "T"}, "ib_surface_wrt requires ib and chemistry")
@@ -986,13 +1190,11 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**body, "igr": "T"}, "IGR does not support the immersed boundary method")
         self.assertRejects({**body, "cyl_coord": "T"}, "require Cartesian coordinates")
         self.assertAccepts({**body, "patch_ib(1)%moving_ibm": 1})
-        self.assertRejects({**body, "patch_ib(1)%moving_ibm": 1, "amr": "T"}, "ib_heat_wrt with a moving immersed boundary is not supported with amr")
+        self.assertRejects({**body, "patch_ib(1)%moving_ibm": 1, "amr": "T"}, "ib_heat_wrt and ib_surface_wrt with a moving immersed boundary are not supported with amr")
 
-    def test_uncover_fill_needs_hllc_cartesian_two_equation_no_amr(self):
+    def test_uncover_fill_needs_hllc_cartesian_two_equation(self):
         body = {**self.case(), "ib_uncover_fill": "T", "patch_ib(1)%moving_ibm": 1}
         self.assertAccepts(body)
-        self.assertRejects({**body, "amr": "T"}, "ib_uncover_fill is not supported with amr")
-        self.assertRejects({**body, "cyl_coord": "T"}, "ib_uncover_fill requires Cartesian coordinates")
         self.assertRejects({**body, "riemann_solver": 1}, "ib_uncover_fill requires riemann_solver = 2")
 
     def test_ib_forces_are_accepted_with_dual_pass_hypoelastic_hlld(self):
@@ -1029,6 +1231,18 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**body, "patch_ib(1)%emissivity": 0.9}, "T_rad must be > 0 when emissivity > 0")
         self.assertRejects({**body, "patch_ib(1)%emissivity": 1.5, "patch_ib(1)%T_rad": 300.0}, "emissivity must be in [0, 1]")
         self.assertAccepts({**body, "patch_ib(1)%emissivity": 0.9, "patch_ib(1)%T_rad": 300.0, "patch_ib(1)%heat_power": 5.0})
+        self.assertRejects({**body, "patch_ib(1)%emissivity": 0.9, "patch_ib(1)%T_rad": 1e10}, "T_rad**4 must fit in single precision")
+
+    def test_a_reacting_surface_radiates_only_with_valid_inputs(self):
+        body = {**self.case(thermal_bc=2, surface_reaction=1), "chemistry": "T", "surface_cantera_file": "surface.yaml", "surface_phase": "surface"}
+        emissivity, bath = "patch_ib(1)%emissivity", "patch_ib(1)%T_rad"
+        self.assertAccepts(body)
+        self.assertAccepts({**body, emissivity: 0.8, bath: 300.0})
+        for invalid in (-0.1, 1.1, float("nan"), float("inf")):
+            self.assertRejects({**body, emissivity: invalid, bath: 300.0}, "emissivity must be in [0, 1]")
+        for invalid in (0.0, -1.0, float("nan"), float("inf")):
+            self.assertRejects({**body, emissivity: 0.8, bath: invalid}, "T_rad must be > 0")
+        self.assertRejects({**body, emissivity: 0.8, bath: 1e10}, "T_rad**4 must fit in single precision")
 
     def test_a_wall_column_needs_a_fixed_inert_isothermal_circle_or_sphere(self):
         col = {
@@ -1068,7 +1282,7 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertAccepts({**reacting, "surface_cantera_file": "s.yaml", "surface_phase": "surf"})
 
     def test_slip_ccst_needs_a_plain_five_equation_flow(self):
-        """ib_slip_ccst holds the total enthalpy of a gamma-law or stiffened-gas gas across a non-blowing slip wall."""
+        """ib_slip_ccst holds the total enthalpy of a gamma-law or stiffened-gas gas across a slip wall (not at its blowing ghosts)."""
         ccst = {**self.case(slip="T"), "ib_slip_ccst": "T"}
         self.assertAccepts(ccst)
         self.assertRejects({**self.case(slip="T"), "ib": "F", "ib_slip_ccst": "T"}, "ib_slip_ccst requires ib to be enabled")
@@ -1076,7 +1290,7 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**ccst, "chemistry": "T"}, "ib_slip_ccst is not supported with chemistry")
         self.assertRejects({**ccst, "bubbles_euler": "T"}, "ib_slip_ccst is not supported with bubbles_euler")
         self.assertRejects({**ccst, "ib_second_order_vel": "T"}, "does not combine with ib_second_order_vel")
-        self.assertRejects({**ccst, "patch_ib(1)%v_blow": 1.0}, "does not combine with a blowing patch_ib")
+        self.assertAccepts({**ccst, "patch_ib(1)%v_blow": 1.0, "patch_ib(1)%inj_radius": 0.05, "patch_ib(1)%inj_center(1)": 0.1})
 
     def test_a_flux_wall_needs_a_fixed_non_blowing_reacting_or_no_slip_surface(self):
         """ib_flux_wall replaces the face fluxes of fixed, non-blowing reacting bodies by the surface solve's rates, and those of
@@ -1084,23 +1298,43 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         mech = {"chemistry": "T", "surface_cantera_file": "s.yaml", "surface_phase": "surf", "ib_flux_wall": "T"}
         flux = {**self.case(surface_reaction=1), **mech}
         self.assertAccepts(flux)
-        self.assertRejects({**flux, "chemistry": "F"}, "ib_flux_wall requires ib and chemistry")
+        self.assertRejects({**flux, "ib": "F"}, "ib_flux_wall requires ib")
         self.assertRejects({**flux, "igr": "T"}, "ib_flux_wall is not supported with igr")
         self.assertRejects({**flux, "model_eqns": 3}, "ib_flux_wall requires model_eqns = 2")
-        self.assertRejects({**flux, "num_fluids": 2}, "ib_flux_wall requires num_fluids = 1")
+        self.assertRejects({**flux, "num_fluids": 2}, "ib_flux_wall with chemistry requires num_fluids = 1")
         self.assertRejects({**flux, "riemann_solver": 1}, "ib_flux_wall requires riemann_solver = 2 (HLLC)")
         self.assertRejects({**flux, "cyl_coord": "T"}, "ib_flux_wall requires Cartesian coordinates")
         self.assertRejects({**flux, "num_particle_clouds": 1}, "ib_flux_wall is not supported with particle clouds")
         self.assertAccepts({**self.case(), **mech})
-        self.assertRejects({**self.case(slip="T"), **mech}, "ib_flux_wall requires a patch_ib with surface_reaction = 1, or a no-slip, non-blowing one")
-        self.assertRejects({**self.case(v_blow=1.0), **mech}, "ib_flux_wall requires a patch_ib with surface_reaction = 1, or a no-slip, non-blowing one")
+        self.assertRejects({**self.case(slip="T"), **mech}, "ib_flux_wall requires a patch_ib with surface_reaction = 1, a no-slip one not blowing over its whole surface, or one with inj_fluid")
+        self.assertRejects({**self.case(v_blow=1.0), **mech}, "ib_flux_wall requires a patch_ib with surface_reaction = 1, a no-slip one not blowing over its whole surface, or one with inj_fluid")
+        self.assertAccepts({**self.case(v_blow=1.0, inj_radius=0.05), **mech})
         self.assertRejects({**flux, "patch_ib(1)%moving_ibm": 1}, "ib_flux_wall requires every immersed boundary to be fixed")
         self.assertRejects({**flux, "hypoelasticity": "T"}, "ib_flux_wall is not supported with hypoelasticity")
-        self.assertRejects({**self.case(), **mech, "amr": "T"}, "ib_flux_wall is not supported with amr")
         second = {**flux, "num_ibs": 2, **{k.replace("patch_ib(1)", "patch_ib(2)"): v for k, v in flux.items() if k.startswith("patch_ib(1)%") and "surface_reaction" not in k}}
         self.assertAccepts(second)
         self.assertRejects({**second, "patch_ib(2)%moving_ibm": 1}, "ib_flux_wall requires every immersed boundary to be fixed")
         self.assertRejects({**flux, "patch_ib(1)%v_blow": 1.0}, "reacting patch_ib(1) cannot also blow")
+
+    def test_a_flux_wall_carries_an_injected_fluid_without_chemistry(self):
+        """Without chemistry, ib_flux_wall sets an inj_fluid port's faces to the injected fluid's fluxes (any number of fluids)."""
+        inj = {**self.case(v_blow=1.0, inj_fluid=2, inj_rho=1000.0, inj_radius=0.05), "num_fluids": 2, "ib_flux_wall": "T"}
+        self.assertAccepts(inj)
+        self.assertAccepts({**inj, "patch_ib(1)%slip": "T"})
+        self.assertRejects(
+            {**inj, "patch_ib(1)%inj_fluid": 0, "patch_ib(1)%slip": "T"},
+            "ib_flux_wall requires a patch_ib with surface_reaction = 1, a no-slip one not blowing over its whole surface, or one with inj_fluid",
+        )
+        self.assertRejects({**inj, "surface_tension": "T"}, "ib_flux_wall is not supported with bubbles_euler, surface_tension or mhd")
+        self.assertRejects({**inj, "riemann_solver": 1}, "ib_flux_wall requires riemann_solver = 2 (HLLC)")
+
+    def test_a_port_flow_control_needs_a_flux_wall_port(self):
+        """inj_tau scales a flux-wall port's blowing speed to hold its mass flow, so it needs that port."""
+        inj = {**self.case(v_blow=1.0, inj_fluid=2, inj_rho=1000.0, inj_radius=0.05), "num_fluids": 2, "ib_flux_wall": "T"}
+        self.assertAccepts({**inj, "patch_ib(1)%inj_tau": 1.0e-6})
+        self.assertRejects({**inj, "patch_ib(1)%inj_tau": -1.0}, "inj_tau must be >= 0")
+        self.assertRejects({**inj, "ib_flux_wall": "F", "patch_ib(1)%inj_tau": 1.0e-6}, "inj_tau requires ib_flux_wall")
+        self.assertRejects({**inj, "patch_ib(1)%inj_fluid": 0, "patch_ib(1)%inj_tau": 1.0e-6}, "inj_tau requires inj_fluid > 0")
 
     def test_the_twall_window_is_read_from_m_constants(self):
         """The bound must track the Fortran parameter the solver actually clamps to, or the two
@@ -1207,8 +1441,9 @@ class TestSimData(ConstraintTestCase):
     def test_rejects_gamma_law(self):
         self.assertRejects({**self.GOOD, "model_eqns": 1}, "sim_data requires model_eqns = 2 or 3")
 
-    def test_rejects_amr(self):
-        self.assertRejects({**self.GOOD, "amr": "T"}, "sim_data is not supported with amr")
+    def test_accepts_amr(self):
+        """With amr both writers read level 0, the fine solution restricted into it."""
+        self.assertAccepts({**self.GOOD, "amr": "T"})
 
     def test_not_tripped_when_disabled(self):
         self.assertAccepts({**BASE_2D, "rho_wrt": "T", "sim_data": "F"})
@@ -1303,6 +1538,16 @@ class TestParticlesLagrange(ConstraintTestCase):
     def test_no_body_forces(self):
         self.assertRejects({**PARTICLES, "bf_y": "T"}, "does not support body forces")
 
+    def test_load_balance(self):
+        balanced = {**PARTICLES, "parallel_io": "T", "particle_params%load_balance": "T"}
+        self.assertAccepts(balanced)
+        self.assertRejects({**balanced, "particles_lagrange": "F"}, "load_balance requires particles_lagrange = T")
+        self.assertRejects({**balanced, "parallel_io": "F"}, "load_balance requires parallel_io = T")
+        for flag in ("amr", "proj_method", "file_per_process"):
+            self.assertRejects({**balanced, flag: "T"}, f"load_balance is not supported with {flag} = T")
+        self.assertRejects({**balanced, "num_bc_patches": 1}, "not supported with boundary patches")
+        self.assertRejects({**balanced, "bc_x%beg": -17}, "not supported with boundary patches")
+
     def test_no_bubble_outputs(self):
         for flag in ("lag_rvel_wrt", "lag_mg_wrt", "lag_betaT_wrt", "lag_betaC_wrt"):
             self.assertRejects({**PARTICLES, flag: "T"}, f"{flag} is a bubble output")
@@ -1359,11 +1604,11 @@ class TestParticlesLagrange(ConstraintTestCase):
         self.assertRejects({**PARTICLES, "particle_params%suth(1)": 110.4}, "needs fluid_pp(1)%cv > 0")
         self.assertAccepts({**PARTICLES, "particle_params%suth(1)": 110.4, "fluid_pp(1)%cv": 717.5})
 
-    def test_no_periodic_boundaries(self):
-        self.assertRejects({**PARTICLES, "bc_y%beg": -1, "bc_y%end": -1}, "periodic and reflective boundaries are not yet supported")
+    def test_periodic_boundaries(self):
+        self.assertAccepts({**PARTICLES, "bc_y%beg": -1, "bc_y%end": -1})
 
-    def test_no_reflective_boundaries(self):
-        self.assertRejects({**PARTICLES, "bc_x%beg": -2}, "bc_x%beg = -2")
+    def test_reflective_boundaries(self):
+        self.assertAccepts({**PARTICLES, "bc_x%beg": -2})
 
     def test_mu_ref_not_needed_without_drag(self):
         params = {k: v for k, v in PARTICLES.items() if k != "particle_params%mu_ref(1)"}
@@ -1371,18 +1616,47 @@ class TestParticlesLagrange(ConstraintTestCase):
 
 
 class TestMusclCharacteristicBcs(ConstraintTestCase):
-    """s_cbc computes characteristic fluxes for WENO only, so MUSCL silently ignored a CBC."""
+    """s_cbc sizes its boundary stencils by the MUSCL order too, so a CBC works with MUSCL (it once ran WENO stencils only)."""
 
     MUSCL = {**{k: v for k, v in BASE.items() if not k.startswith("weno")}, "recon_type": 2, "muscl_order": 2, "muscl_lim": 1}
 
-    def test_rejects_cbc_with_muscl(self):
-        self.assertRejects({**self.MUSCL, "bc_x%end": -6}, "bc_x%end is not compatible with recon_type = 2 (MUSCL)")
+    def test_accepts_cbc_with_muscl(self):
+        for order in (1, 2):
+            for bc in (-5, -6, -7, -8):
+                self.assertAccepts({**self.MUSCL, "muscl_order": order, "bc_x%beg": bc, "bc_x%end": -6})
 
     def test_accepts_non_characteristic_bc_with_muscl(self):
         self.assertAccepts({**self.MUSCL, "bc_x%beg": -3, "bc_x%end": -3})
 
     def test_accepts_cbc_with_weno(self):
         self.assertAccepts({**BASE, "bc_x%beg": -6, "bc_x%end": -6})
+
+
+class TestMusclChar(ConstraintTestCase):
+    """muscl_char limits in characteristic variables of the 5-equation model's stiffened-gas mixture: second-order MUSCL only."""
+
+    MUSCL = TestMusclCharacteristicBcs.MUSCL
+
+    def test_accepts_muscl_char(self):
+        for bc in (-3, -6):
+            self.assertAccepts({**self.MUSCL, "muscl_char": "T", "bc_x%beg": bc, "bc_x%end": bc})
+
+    def test_rejects_muscl_char_with_weno(self):
+        self.assertRejects({**BASE, "muscl_char": "T"}, "muscl_char requires recon_type = 2 and muscl_order = 2")
+
+    def test_rejects_muscl_char_first_order(self):
+        self.assertRejects({**self.MUSCL, "muscl_order": 1, "muscl_char": "T"}, "muscl_char requires recon_type = 2 and muscl_order = 2")
+
+    def test_rejects_muscl_char_other_models(self):
+        self.assertRejects({**self.MUSCL, "muscl_char": "T", "model_eqns": 3}, "muscl_char requires model_eqns = 2")
+
+    def test_rejects_muscl_char_surface_tension(self):
+        # surface tension splits the MUSCL call around the energy, and the pass needs the whole primitive vector
+        self.assertRejects({**self.MUSCL, "muscl_char": "T", "surface_tension": "T"}, "muscl_char does not support surface_tension")
+
+    def test_rejects_muscl_char_3d_cylindrical(self):
+        # the azimuthal sweep reconstructs a Cartesian remainder of the velocity pair, not the normal velocity
+        self.assertRejects({**self.MUSCL, "muscl_char": "T", "cyl_coord": "T", "p": 8}, "muscl_char does not support 3D cylindrical coordinates")
 
 
 class TestCylinderAxis(ConstraintTestCase):
@@ -1422,6 +1696,152 @@ class TestCylinderAxis(ConstraintTestCase):
         self.assertRejects(self.case(length_z=0.2), self.MSG)
 
 
+class TestCylindricalPatchBc(unittest.TestCase):
+    """A patch_bc on the r = 0 face of a cylindrical grid would overwrite the axis treatment (pre_process stage)."""
+
+    @staticmethod
+    def errors(params) -> str:
+        try:
+            CaseValidator(dict(params)).validate("pre_process")
+        except CaseConstraintError as exc:
+            return str(exc)
+        return ""
+
+    def patch(self, base, loc, **extra):
+        return {**base, "bc_x%beg": -3, "bc_x%end": -3, "num_bc_patches": 1, "patch_bc(1)%dir": 2, "patch_bc(1)%loc": loc, "patch_bc(1)%type": -16, **extra}
+
+    def test_3d_circle_on_the_wall_is_accepted_but_on_the_axis_is_not(self):
+        circle = {"patch_bc(1)%geometry": 2, "patch_bc(1)%radius": 0.2, "patch_bc(1)%centroid(1)": 0.5, "patch_bc(1)%centroid(3)": 1.0}
+        self.assertNotIn("axis", self.errors(self.patch(CYL_3D, 1, **circle)))
+        self.assertIn("cannot be on the axis", self.errors(self.patch(CYL_3D, -1, **circle)))
+
+    def test_2d_axisymmetric_line_on_the_axis(self):
+        line = {"patch_bc(1)%geometry": 1, "patch_bc(1)%centroid(1)": 0.5, "patch_bc(1)%length(1)": 0.2}
+        self.assertIn("cannot be on the axis", self.errors(self.patch(CYL_2D, -1, **line)))
+        self.assertNotIn("axis", self.errors(self.patch(CYL_2D, 1, **line)))
+        self.assertNotIn("axis", self.errors(self.patch({**CYL_2D, "cyl_coord": "F"}, -1, **line)))
+
+
+class TestCylindricalRejections(ConstraintTestCase):
+    """Combinations that run but give wrong answers in cylindrical coordinates are refused (#2590-#2600)."""
+
+    AXISYM = CYL_2D
+    CYL_3D = CYL_3D
+
+    def test_fixtures_are_valid(self):
+        self.assertAccepts(self.AXISYM)
+        self.assertAccepts(self.CYL_3D)
+
+    def test_3d_theta_must_be_a_full_periodic_turn(self):
+        self.assertRejects({**self.CYL_3D, "z_domain%beg": -math.pi, "z_domain%end": math.pi}, "z_domain must be [0, 2*pi]")
+        self.assertRejects({**self.CYL_3D, "z_domain%end": math.pi}, "z_domain must be [0, 2*pi]")
+        self.assertRejects({**self.CYL_3D, "bc_z%beg": -2, "bc_z%end": -2}, "must be -1 (periodic)")
+
+    def test_3d_annulus_is_rejected_but_2d_annulus_is_not(self):
+        self.assertRejects({**self.CYL_3D, "y_domain%beg": 0.5}, "y_domain%beg must be 0")
+        self.assertAccepts({**self.AXISYM, "y_domain%beg": 0.5, "patch_icpp(1)%y_centroid": 0.75, "patch_icpp(1)%length_y": 0.5})
+
+    def test_mhd(self):
+        self.assertRejects({**self.AXISYM, "mhd": "T"}, "MHD does not support cylindrical coordinates")
+
+    def test_ib(self):
+        ib = {k: v for k, v in CYLINDER.items() if k.startswith(("ib", "num_ibs", "fd_order", "patch_ib"))}
+        self.assertAccepts({**self.AXISYM, **ib})
+        self.assertAccepts({**self.AXISYM, **ib, "ib_force_wrt": "F"})
+
+    def test_ib_3d_cylindrical(self):
+        # 3D cylindrical: fixed bodies of the analytic shapes, placed in Cartesian space, with TSC image points (#2592)
+        ib = {k: v for k, v in CYLINDER.items() if k.startswith(("ib", "num_ibs", "fd_order", "patch_ib"))}
+        sphere = {**self.CYL_3D, **ib, "patch_ib(1)%geometry": 8, "patch_ib(1)%radius": 0.2, "patch_ib(1)%z_centroid": 0.5, "ib_force_wrt": "T"}
+        self.assertAccepts(sphere)
+        for geometry in (9, 10, 13):
+            self.assertAccepts({**sphere, "patch_ib(1)%geometry": geometry, "patch_ib(1)%length_x": 0.2, "patch_ib(1)%length_y": 0.2, "patch_ib(1)%length_z": 0.2})
+        for geometry in (11, 12):
+            self.assertRejects({**sphere, "patch_ib(1)%geometry": geometry}, "patch_ib(1)%geometry must be 8, 9, 10 or 13")
+        for moving in (1, 2):
+            self.assertAccepts({**sphere, "patch_ib(1)%moving_ibm": moving, "patch_ib(1)%mass": 1.0, "patch_ib(1)%vel(2)": 0.1})
+        self.assertRejects({**sphere, "patch_ib(1)%moving_ibm": 2, "patch_ib(1)%mass": 1.0, "collision_model": 1}, "IB collisions (collision_model) are not supported")
+        self.assertRejects({**sphere, "patch_ib(1)%moving_ibm": 1, "patch_ib(1)%kin_model": 1, "patch_ib(1)%kin_freq": 1.0}, "kin_model is not supported in 3D cylindrical")
+        self.assertRejects({**sphere, "ib_ip_interp": 1}, "3D cylindrical immersed boundaries require TSC image points")
+        self.assertRejects({**sphere, "ib_second_order_vel": "T"}, "3D cylindrical immersed boundaries require TSC image points")
+
+    def test_ib_axisymmetric_forces_and_axial_motion(self):
+        # 2D axisymmetric: r-weighted force sums, and bodies that translate along the axis (#2592)
+        ib = {k: v for k, v in CYLINDER.items() if k.startswith(("ib", "num_ibs", "fd_order", "patch_ib"))}
+        self.assertAccepts({**self.AXISYM, **ib, "ib_force_wrt": "T"})
+        for moving in (1, 2):
+            body = {**self.AXISYM, **ib, "patch_ib(1)%moving_ibm": moving, "patch_ib(1)%mass": 1.0, "patch_ib(1)%vel(1)": 0.1}
+            self.assertAccepts(body)
+            self.assertRejects({**body, "patch_ib(1)%vel(2)": 0.1}, "patch_ib(1)%vel(2) must be 0 in 2D axisymmetric coordinates")
+            for j in (1, 2, 3):
+                self.assertRejects({**body, f"patch_ib(1)%angular_vel({j})": 0.1}, "patch_ib(1)%angular_vel must be 0 in 2D axisymmetric coordinates")
+        # a fixed body keeps whatever velocity it is given (unused)
+        self.assertAccepts({**self.AXISYM, **ib, "patch_ib(1)%vel(2)": 0.1})
+        # the uncovered-cell fill averages intensive states: 2D axisymmetric yes, 3D cylindrical (no moving bodies) no
+        fill = {**ib, "ib_uncover_fill": "T", "patch_ib(1)%moving_ibm": 1, "patch_ib(1)%vel(1)": 0.1}
+        self.assertAccepts({**self.AXISYM, **fill})
+        self.assertRejects({**self.CYL_3D, **fill, "patch_ib(1)%geometry": 8}, "ib_uncover_fill does not support 3D cylindrical coordinates")
+
+    def test_bubbles_lagrange_in_3d(self):
+        self.assertRejects({**self.CYL_3D, "bubbles_lagrange": "T"}, "bubbles_lagrange does not support 3D cylindrical coordinates")
+        self.assertNotIn("3D cylindrical", self.errors_for({**self.AXISYM, "bubbles_lagrange": "T"}))
+
+    def test_bubbles_lagrange_two_way_coupling_is_allowed_in_2d(self):
+        two_way = CONSTRAINTS["lag_params%coupling"]["names"]["two_way"]
+        self.assertNotIn("cylindrical", self.errors_for({**self.AXISYM, "bubbles_lagrange": "T", "lag_params%coupling": two_way}))
+
+    def test_post_process_outputs(self):
+        def post_errors(params):
+            try:
+                CaseValidator(dict(params)).validate("post_process")
+            except CaseConstraintError as exc:
+                return str(exc)
+            return ""
+
+        for flag in ("qm_wrt", "liutex_wrt"):
+            self.assertIn(f"{flag} requires Cartesian coordinates", post_errors({**self.CYL_3D, flag: "T"}))
+            self.assertIn(f"{flag} requires p > 0 (3D)", post_errors({**BASE_2D, flag: "T"}))
+        self.assertIn("sim_data requires Cartesian coordinates", post_errors({**self.CYL_3D, "sim_data": "T"}))
+
+    def test_synthetic_turbulence(self):
+        self.assertRejects({**self.AXISYM, "synthetic_turbulence": "T", "num_turbulent_sources": 1}, "synthetic_turbulence requires Cartesian coordinates")
+
+    @staticmethod
+    def pre_errors(params) -> str:
+        try:
+            CaseValidator(dict(params)).validate("pre_process")
+        except CaseConstraintError as exc:
+            return str(exc)
+        return ""
+
+    def test_body_forces_only_axial(self):
+        def bf(d):
+            return {f"bf_{d}": "T", f"k_{d}": 0.0, f"w_{d}": 0.0, f"p_{d}": 0.0, f"g_{d}": 9.8}
+
+        self.assertAccepts({**self.AXISYM, **bf("x")})
+        self.assertAccepts({**self.CYL_3D, **bf("x")})
+        self.assertRejects({**self.AXISYM, **bf("y")}, "bf_y requires Cartesian coordinates")
+        self.assertRejects({**self.CYL_3D, **bf("z")}, "bf_z requires Cartesian coordinates")
+        self.assertAccepts({**BASE_2D, **bf("y")})
+
+    def test_muscl_in_2d_axisymmetric(self):
+        def muscl(case):
+            return {**{k: v for k, v in case.items() if not k.startswith("weno")}, "recon_type": 2, "muscl_order": 2, "muscl_lim": 1}
+
+        self.assertRejects(muscl(self.AXISYM), "recon_type = 2 (MUSCL) does not support 2D axisymmetric")
+        self.assertAccepts(muscl(BASE_2D))
+        self.assertAccepts(muscl(self.CYL_3D))
+
+    def test_simplex_perturb_in_3d(self):
+        self.assertIn("simplex_perturb does not support 3D cylindrical", self.pre_errors({**self.CYL_3D, "simplex_perturb": "T"}))
+        self.assertNotIn("simplex_perturb", self.pre_errors({**self.AXISYM, "simplex_perturb": "T"}))
+
+    def test_mixlayer(self):
+        for flag, case in (("mixlayer_vel_profile", self.AXISYM), ("mixlayer_perturb", self.CYL_3D)):
+            self.assertIn(f"{flag} requires Cartesian coordinates", self.pre_errors({**case, flag: "T"}))
+            self.assertNotIn(f"{flag} requires Cartesian", self.pre_errors({**case, "cyl_coord": "F", flag: "T"}))
+
+
 class TestAmrVettedFlags(unittest.TestCase):
     """AMR fails closed: a logical switch nobody has checked against the grid swap is rejected."""
 
@@ -1452,3 +1872,24 @@ class TestTwoWayBodyMass(ConstraintTestCase):
     def test_a_fixed_or_prescribed_body_needs_no_mass(self):
         self.assertAccepts(self.case(moving_ibm=0))
         self.assertAccepts(self.case(moving_ibm=1))
+
+
+class TestDownSample(unittest.TestCase):
+    """down_sample is rejected with bubbles_euler: its output branch ignores the downsampled buffer (#1680)."""
+
+    GOOD = {"parallel_io": "T", "file_per_process": "T", "down_sample": "T", "igr": "T", "m": 29, "n": 29, "p": 29}
+
+    def errors(self, params):
+        validator = CaseValidator(dict(params))
+        validator.check_parallel_io_pre_process()
+        return validator.errors
+
+    def test_accepts_igr_down_sample(self):
+        self.assertEqual(self.errors(self.GOOD), [])
+
+    def test_rejects_bubbles_euler(self):
+        self.assertTrue(any("not supported with bubbles_euler" in e for e in self.errors({**self.GOOD, "bubbles_euler": "T"})))
+        self.assertTrue(any("not supported with bubbles_euler" in e for e in self.errors({**self.GOOD, "bubbles_euler": "T", "qbmm": "T"})))
+
+    def test_bubbles_euler_without_down_sample_is_fine(self):
+        self.assertEqual(self.errors({"parallel_io": "T", "bubbles_euler": "T"}), [])

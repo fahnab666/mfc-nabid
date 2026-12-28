@@ -4,7 +4,9 @@ import glob
 import hashlib
 import itertools
 import json
+import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -61,8 +63,8 @@ def get_post_process_mods(case_params: dict) -> dict:
     if CFG().single:
         # Same --single guard; it must live here because the generated case embeds the post params directly.
         mods.update(POST_PROCESS_3D_PARAMS)
-        # Particles need fd_order 2 or 4, which also suits the vorticity output
-        if case_params.get("particles_lagrange", "F") == "T":
+        # Particles and cluster_type = 1 need fd_order 2 or 4, which also suits the vorticity output
+        if case_params.get("particles_lagrange", "F") == "T" or case_params.get("lag_params%cluster_type") == 1:
             mods.pop("fd_order")
     return mods
 
@@ -453,8 +455,8 @@ if "post_process" in ARGS["mfc"]["targets"]:
         mods["parallel_io"] = "F"
     if case['p'] != 0:
         mods.update({json.dumps(POST_PROCESS_3D_PARAMS)})
-        # Particles need fd_order 2 or 4, which also suits the vorticity output
-        if case.get('particles_lagrange') == 'T':
+        # Particles and cluster_type = 1 need fd_order 2 or 4, which also suits the vorticity output
+        if case.get('particles_lagrange') == 'T' or case.get('lag_params%cluster_type') == 1:
             mods.pop('fd_order')
 else:
     mods = {json.dumps(POST_PROCESS_OFF_PARAMS)}
@@ -507,6 +509,8 @@ print(json.dumps({{**case, **mods}}))
             tolerance = 1e-8
         elif "Axisymmetric" in self.trace.split(" -> "):
             tolerance = 1e-11
+        elif self.params.get("surface_tension", "F") == "T" and self.params.get("bc_x%beg") in (-5, -16):
+            tolerance = 1e-11  # contact lines on walls
 
         return 1e8 * tolerance if single else tolerance
 
@@ -615,8 +619,8 @@ def define_convergence_case(trace: str, spec: dict, ppn: int = None) -> TestCase
 
 def define_case_d(
     stack: CaseGeneratorStack,
-    newTrace: str,
-    newMods: dict,
+    new_trace: str,
+    new_mods: dict,
     ppn: int = None,
     functor: Callable = None,
     override_tol: float = None,
@@ -630,13 +634,13 @@ def define_case_d(
     for mod in stack.mods:
         mods.update(mod)
 
-    mods.update(newMods)
+    mods.update(new_mods)
 
-    if isinstance(newTrace, str):
-        newTrace = [newTrace]
+    if isinstance(new_trace, str):
+        new_trace = [new_trace]
 
     traces: list = []
-    for trace in stack.trace[:] + newTrace:
+    for trace in stack.trace[:] + new_trace:
         if not common.isspace(trace):
             traces.append(trace)
 
@@ -648,6 +652,8 @@ def input_bubbles_lagrange(self):
         copy_input_lagrange("/3D_lagrange_bubblescreen", f"{self.get_dirpath()}")
     elif "lagrange_shbubcollapse" in self.trace:
         copy_input_lagrange("/3D_lagrange_shbubcollapse", f"{self.get_dirpath()}")
+    elif "cloud under block" in self.trace:
+        write_input_file(self.get_dirpath(), "lag_bubbles.dat", lag_cloud_bubbles())
     else:
         create_input_lagrange(f"{self.get_dirpath()}")
 
@@ -661,8 +667,19 @@ def input_particles(self):
         subprocess.run([sys.executable, gen, self.get_dirpath()], check=True)
     elif "Wall Layer" in trace:
         create_input_wall_particles(self.get_dirpath())
+    elif "Dense Lattice" in trace:
+        create_input_lattice_particles(self.get_dirpath())
+    elif "Rank Cuts" in trace:
+        create_input_graded_particles(self.get_dirpath())
+    elif "Four-way Coupling" in trace:
+        create_input_collision_particles(self.get_dirpath())
+    elif "cloud under block" in trace:
+        write_input_file(self.get_dirpath(), "particles.dat", lag_cloud_particles())
     else:
         create_input_particles(self.get_dirpath(), int(self.params["p"]) > 0)
+    if "Uneven Cuts" in trace:
+        # 2x1x2 ranks on the 60x30x50 grid: x cut through the moving particles, a 6-cell z block holding the pressure jump
+        common.file_write(os.path.join(self.get_dirpath(), "rank_cuts.dat"), "2 1 2\n0 30 60\n0 30\n0 6 50\n")
 
 
 def create_input_lagrange(path_test):
@@ -673,6 +690,31 @@ def create_input_lagrange(path_test):
 
     with open(file_path_lagrange, "w") as file:
         file.write("0.5\t0.5\t0.5\t0.0\t0.0\t0.0\t8.0e-03\t0.0\n")
+
+
+# A Lagrangian cloud along y = 0.5013 across both x faces of the 2D test grid's block LAG_CLOUD_BLOCK (x in [0.44, 0.6], y in
+# [0.4, 0.6]): two level-0 entities whose kernels reach into it, four owned by it with kernels past its faces. No entity starts
+# on a cell face.
+LAG_CLOUD_X = (0.4105, 0.4305, 0.4455, 0.4705, 0.5105, 0.5505, 0.5905)
+LAG_CLOUD_COUNT = len(LAG_CLOUD_X)
+LAG_CLOUD_BLOCK = {"amr_block_beg(1)": 22, "amr_block_end(1)": 29, "amr_block_beg(2)": 16, "amr_block_end(2)": 23}
+
+
+def lag_cloud_bubbles(xs=LAG_CLOUD_X, y=0.5013, rdot=0.0, r0=8.0e-3):
+    """lag_bubbles.dat rows (x, y, z, u, v, w, R0, Rdot) for bubbles at xs on the line y."""
+    return "".join(f"{x}\t{y}\t0.0\t0.0\t0.0\t0.0\t{r0}\t{rdot}\n" for x in xs)
+
+
+def lag_cloud_particles(xs=LAG_CLOUD_X, y=0.5013, rp=5.0e-3, v=0.5):
+    """particles.dat rows (x, y, z, u, v, w, r) for particles at xs on the line y, moving along x in alternating directions; the
+    one at 0.4455 crosses the block face x = 0.44 within 25 steps of the test dt."""
+    return "".join(f"{x:.6e} {y:.6e} 0.0 {v if i % 2 else -v:.6e} 0.0 0.0 {rp:.6e}\n" for i, x in enumerate(xs))
+
+
+def write_input_file(path_test: str, name: str, text: str):
+    os.makedirs(os.path.join(path_test, "input"), exist_ok=True)
+    with open(os.path.join(path_test, "input", name), "w") as f:
+        f.write(text)
 
 
 # Number of particles create_input_particles writes; particle tests set nparticles_glb to it
@@ -711,6 +753,63 @@ def create_input_wall_particles(path_test: str):
     rows = [((x, rp, 0.0), (0.0, -v, 0.0)) for x in (0.305, 0.309, 0.313)]
     rows += [((rp, y, 0.0), (-v, 0.0, 0.0)) for y in (0.5075, 0.5115, 0.5155)]
     write_input_particles(path_test, rows, rp)
+
+
+# Number of particles create_input_collision_particles writes
+PARTICLE_COLLISION_TEST_COUNT = 5
+
+
+def create_input_collision_particles(path_test: str):
+    """Write PARTICLE_COLLISION_TEST_COUNT 2D particles for four-way coupling with periodic x and reflective y: a head-on
+    pair meeting on the x = 0.5 rank face, a fast particle wrapping across x = 0 into a slower one, and one hitting the
+    y = 0 wall. No particle starts on a cell face of the test grid."""
+    rp = 5.0e-3
+    rows = [
+        ((0.492, 0.5125, 0.0), (0.5, 0.0, 0.0)),
+        ((0.508, 0.5125, 0.0), (-0.5, 0.0, 0.0)),
+        ((0.992, 0.3125, 0.0), (1.0, 0.0, 0.0)),
+        ((0.008, 0.3125, 0.0), (0.4, 0.0, 0.0)),
+        ((0.71, 0.0105, 0.0), (0.0, -0.5, 0.0)),
+    ]
+    write_input_particles(path_test, rows, rp)
+
+
+# Number of particles create_input_lattice_particles writes
+PARTICLE_LATTICE_TEST_COUNT = 512
+
+
+def create_input_lattice_particles(path_test: str):
+    """Write PARTICLE_LATTICE_TEST_COUNT 3D particles at rest in two FCC blocks of 4x4x4 unit cells with nearest neighbours 0.99
+    diameters apart, so each interior particle touches 12 neighbours (2352 pairs): one block across the mid-planes (the 2-rank face) and one
+    around the corner (the periodic seams in x, y and z). The jitter keeps every pair overlapping but unequal, so the contact
+    forces do not cancel and a missed or doubled pair changes the result."""
+    rp = 5.0e-3
+    a = 0.99 * 2.0 * rp * math.sqrt(2.0)
+    basis = ((0.0, 0.0, 0.0), (0.5, 0.5, 0.0), (0.5, 0.0, 0.5), (0.0, 0.5, 0.5))
+    rng = random.Random(7)
+    rows = []
+    for centre in ((0.5013, 0.5027, 0.5041), (0.0013, 0.0027, 0.0041)):
+        for cell in itertools.product(range(4), repeat=3):
+            for b in basis:
+                pos = tuple((c + (n + o - 2.0) * a + rng.uniform(-1.5e-5, 1.5e-5)) % 1.0 for c, n, o in zip(centre, cell, b))
+                rows.append((pos, (0.0, 0.0, 0.0)))
+    write_input_particles(path_test, rows, rp)
+
+
+# Number of particles create_input_graded_particles writes
+PARTICLE_GRADED_TEST_COUNT = 10512
+
+
+def create_input_graded_particles(path_test: str):
+    """Write PARTICLE_GRADED_TEST_COUNT 3D particles at rest in 110 slabs along x whose count falls off with x, densest at x = 0,
+    so the 4-rank cuts along x sit near ties and move for a small change of the search's settings. No particle starts on a
+    cell face of the 120x25x25 grid."""
+    rows = []
+    for i in range(110):
+        x = (i + 0.37) / 110.0
+        for k in range(1000 if i < 4 else round(500 * math.exp(-x / 0.15))):
+            rows.append(((x, (k % 29 + 0.43) / 29.0, ((7 * k) % 37 + 0.29) / 37.0), (0.0, 0.0, 0.0)))
+    write_input_particles(path_test, rows, 1.0e-3)
 
 
 def write_input_particles(path_test: str, rows: list, rp: float):

@@ -42,7 +42,7 @@ module m_start_up
     public :: s_read_input_file, s_check_input_file, s_read_grid_data_files, s_read_ic_data_files, s_read_serial_grid_data_files, &
         & s_read_serial_ic_data_files, s_read_parallel_grid_data_files, s_read_parallel_ic_data_files, s_check_grid_data_files, &
         & s_initialize_modules, s_initialize_mpi_domain, s_finalize_modules, s_apply_initial_condition, s_save_data, s_read_grid, &
-        & s_write_ib_state_0
+        & s_write_particle_input_files
 
     abstract interface
 
@@ -140,26 +140,28 @@ contains
 
     end subroutine s_check_input_file
 
-    !> @brief Generates the particle-cloud beds (if any) and writes the initial IB state file that simulation reads back at startup
-    !! (src/simulation/m_start_up.fpp:s_read_ib_restart_data). Must run after the domain is decomposed (s_initialize_mpi_domain) and
-    !! the grid is populated (s_read_grid). Under file_per_process every rank computes the same deterministic placement and keeps
-    !! only the IBs f_local_rank_owns_location says are its own; otherwise rank 0 alone generates and writes every IB.
-    impure subroutine s_write_ib_state_0()
+    !> @brief Generates the particle clouds and writes the IB and EL time-step-0 state files simulation reads at startup. Call after
+    !! s_initialize_mpi_domain and s_read_grid.
+    impure subroutine s_write_particle_input_files()
 
         type(ib_patch_parameters), allocatable :: particle_cloud_ibs(:)
-        integer                                :: num_particle_cloud_ibs
+        real(wp), allocatable                  :: lag_entities(:,:)
+        integer                                :: num_particle_cloud_ibs, num_lag_entities
         type(bounds_info), dimension(3)        :: glb_bounds
 
-        if (.not. ib) return
+        if (.not. (ib .or. euler_lagrange)) return
         if (.not. file_per_process .and. proc_rank /= 0) return
 
         glb_bounds = (/x_domain_glb, y_domain_glb, z_domain_glb/)
 
-        call s_generate_particle_clouds(glb_bounds, particle_cloud_ibs, num_particle_cloud_ibs)
-        call s_write_ib_state_0_file(glb_bounds, particle_cloud_ibs, num_particle_cloud_ibs)
-        deallocate (particle_cloud_ibs)
+        call s_generate_particle_clouds(glb_bounds, particle_cloud_ibs, num_particle_cloud_ibs, lag_entities, num_lag_entities)
+        if (ib) call s_write_ib_state_0_file(glb_bounds, particle_cloud_ibs, num_particle_cloud_ibs)
+        if (proc_rank == 0 .and. num_lag_entities > 0) then
+            call s_write_el_state_0_file(lag_entities, num_lag_entities)
+        end if
+        deallocate (particle_cloud_ibs, lag_entities)
 
-    end subroutine s_write_ib_state_0
+    end subroutine s_write_particle_input_files
 
     !> The goal of this subroutine is to read in any preexisting grid data as well as based on the imported grid, complete the
     !! necessary global computational domain parameters.
@@ -434,7 +436,7 @@ contains
         integer, dimension(MPI_STATUS_SIZE)  :: status
         integer(KIND=MPI_OFFSET_KIND)        :: disp
         integer(KIND=MPI_OFFSET_KIND)        :: m_MOK, n_MOK, p_MOK
-        integer(KIND=MPI_OFFSET_KIND)        :: WP_MOK, var_MOK
+        integer(KIND=MPI_OFFSET_KIND)        :: STP_MOK, var_MOK
         integer(KIND=MPI_OFFSET_KIND)        :: MOK
         character(LEN=path_len + 2*name_len) :: file_loc
         logical                              :: file_exist
@@ -460,17 +462,17 @@ contains
             m_MOK = int(m_glb + 1, MPI_OFFSET_KIND)
             n_MOK = int(n_glb + 1, MPI_OFFSET_KIND)
             p_MOK = int(p_glb + 1, MPI_OFFSET_KIND)
-            WP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
+            STP_MOK = int(storage_size(0._stp)/8, MPI_OFFSET_KIND)
             MOK = int(1._wp, MPI_OFFSET_KIND)
 
             do i = 1, sys_size
                 var_MOK = int(i, MPI_OFFSET_KIND)
 
                 ! Initial displacement to skip at beginning of file
-                disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
 
-                call MPI_FILE_SET_VIEW(ifile, disp, mpi_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
-                call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size, mpi_p, status, ierr)
+                call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
+                call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
             end do
 
             if (qbmm .and. .not. polytropic) then
@@ -478,10 +480,10 @@ contains
                     var_MOK = int(i, MPI_OFFSET_KIND)
 
                     ! Initial displacement to skip at beginning of file
-                    disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*WP_MOK*(var_MOK - 1)
+                    disp = m_MOK*max(MOK, n_MOK)*max(MOK, p_MOK)*STP_MOK*(var_MOK - 1)
 
-                    call MPI_FILE_SET_VIEW(ifile, disp, mpi_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
-                    call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size, mpi_p, status, ierr)
+                    call MPI_FILE_SET_VIEW(ifile, disp, mpi_io_p, MPI_IO_DATA%view(i), 'native', mpi_info_int, ierr)
+                    call MPI_FILE_READ(ifile, MPI_IO_DATA%var(i)%sf(:,:,:), data_size*mpi_io_type, mpi_io_p, status, ierr)
                 end do
             end if
 
@@ -589,7 +591,7 @@ contains
             call s_infinite_relaxation_k(ic%q_cons_vf)
         end if
 
-        if (chemistry) then
+        if (chemistry .or. heat_conduction) then
             call s_write_data_files(ic%q_cons_vf, ic%q_prim_vf, ic%bc_type, ic%q_T_sf)
         else
             call s_write_data_files(ic%q_cons_vf, ic%q_prim_vf, ic%bc_type)
@@ -609,7 +611,7 @@ contains
         call s_mpi_barrier()
 
         if (num_procs > 1) then
-            call mpi_bcast_time_step_values(proc_time, time_avg)
+            call s_mpi_gather_time_step_values(proc_time, time_avg)
         end if
 
         if (proc_rank == 0) then

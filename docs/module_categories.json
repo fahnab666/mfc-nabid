@@ -15,7 +15,13 @@
             "m_riemann_solver_hypo_hlld",
             "m_muscl",
             "m_variables_conversion",
-            "m_thinc"
+            "m_thinc",
+            "m_projection",
+            "m_projection_helpers",
+            "m_multigrid",
+            "m_multigrid_levels",
+            "m_multigrid_exchange",
+            "m_multigrid_bottom"
         ]
     },
     {
@@ -58,6 +64,7 @@
             "m_igr",
             "m_ib_patches",
             "m_ib_wall_column",
+            "m_ib_surface_chem",
             "m_compute_levelset"
         ]
     },
@@ -79,6 +86,7 @@
             "m_global_parameters",
             "m_global_parameters_common",
             "m_mpi_common",
+            "m_load_balance",
             "m_mpi_proxy",
             "m_constants",
             "m_precision_select",
@@ -97,6 +105,7 @@
             "m_box",
             "m_amr",
             "m_amr_state",
+            "m_amr_cyl",
             "m_amr_distribution",
             "m_amr_wave",
             "m_amr_store",
@@ -106,6 +115,7 @@
             "m_amr_frame",
             "m_amr_transfer",
             "m_amr_advance",
+            "m_amr_rk_update",
             "m_amr_stage",
             "m_amr_cluster",
             "m_amr_regrid",
